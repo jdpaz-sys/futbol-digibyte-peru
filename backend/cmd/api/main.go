@@ -242,43 +242,120 @@ func bootstrapSuperAdmin(ctx context.Context, pool *pgxpool.Pool, logger *slog.L
 		return errors.New("BOOTSTRAP_ADMIN_NOMBRE debe tener entre 2 y 150 caracteres")
 	}
 
-	var existingID uuid.UUID
-	err := pool.QueryRow(ctx, `SELECT id FROM usuarios WHERE LOWER(email) = $1`, email).Scan(&existingID)
-	if err == nil {
-		logger.Info("bootstrap_super_admin_already_exists",
+	opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	tx, err := pool.Begin(opCtx)
+	if err != nil {
+		return fmt.Errorf("error iniciando transacción de bootstrap SUPER_ADMIN: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback(opCtx)
+	}()
+
+	var (
+		existingID       uuid.UUID
+		existingRol      string
+		existingPassHash string
+		existingNombre   string
+		existingActivo   bool
+	)
+
+	const selectSQL = `
+		SELECT id, rol, password_hash, nombre_completo, activo
+		FROM usuarios
+		WHERE LOWER(email) = $1
+		FOR UPDATE`
+
+	err = tx.QueryRow(opCtx, selectSQL, email).Scan(
+		&existingID,
+		&existingRol,
+		&existingPassHash,
+		&existingNombre,
+		&existingActivo,
+	)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		passwordHash, hashErr := auth.HashPassword(password)
+		if hashErr != nil {
+			return fmt.Errorf("error hasheando contraseña de SUPER_ADMIN: %w", hashErr)
+		}
+
+		var createdID uuid.UUID
+		const insertSQL = `
+			INSERT INTO usuarios (rol, email, password_hash, nombre_completo, activo, email_verificado_at)
+			VALUES ($1, $2, $3, $4, true, NOW())
+			RETURNING id`
+
+		if insertErr := tx.QueryRow(opCtx, insertSQL, apphttp.RoleSuperAdmin, email, passwordHash, nombre).Scan(&createdID); insertErr != nil {
+			return fmt.Errorf("error insertando SUPER_ADMIN: %w", insertErr)
+		}
+
+		if commitErr := tx.Commit(opCtx); commitErr != nil {
+			return fmt.Errorf("error confirmando alta de SUPER_ADMIN: %w", commitErr)
+		}
+
+		logger.Info("bootstrap_super_admin_created",
+			slog.String("id", createdID.String()),
+			slog.String("email", email),
+		)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("error verificando existencia de SUPER_ADMIN: %w", err)
+	}
+
+	if existingRol != apphttp.RoleSuperAdmin {
+		return fmt.Errorf("conflicto de seguridad: el correo %s pertenece al rol %s y no puede escalarse a SUPER_ADMIN", email, existingRol)
+	}
+
+	passwordMatches, verifyErr := auth.VerifyPassword(password, existingPassHash)
+	passwordOutdated := verifyErr != nil || !passwordMatches
+	nameOutdated := existingNombre != nombre
+
+	if existingActivo && !passwordOutdated && !nameOutdated {
+		if commitErr := tx.Commit(opCtx); commitErr != nil {
+			return fmt.Errorf("error cerrando verificación de SUPER_ADMIN: %w", commitErr)
+		}
+		logger.Info("bootstrap_super_admin_intact",
 			slog.String("id", existingID.String()),
 			slog.String("email", email),
 		)
 		return nil
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("error verificando existencia de SUPER_ADMIN: %w", err)
-	}
 
-	passwordHash, err := auth.HashPassword(password)
-	if err != nil {
-		return fmt.Errorf("error hasheando contraseña de SUPER_ADMIN: %w", err)
-	}
-
-	var createdID uuid.UUID
-	const insertSQL = `
-		INSERT INTO usuarios (rol, email, password_hash, nombre_completo, activo, email_verificado_at)
-		VALUES ('SUPER_ADMIN', $1, $2, $3, true, NOW())
-		ON CONFLICT (LOWER(email)) DO NOTHING
-		RETURNING id`
-
-	err = pool.QueryRow(ctx, insertSQL, email, passwordHash, nombre).Scan(&createdID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			logger.Info("bootstrap_super_admin_already_exists", slog.String("email", email))
-			return nil
+	nextHash := existingPassHash
+	if passwordOutdated {
+		hashed, hashErr := auth.HashPassword(password)
+		if hashErr != nil {
+			return fmt.Errorf("error regenerando hash Argon2id de SUPER_ADMIN: %w", hashErr)
 		}
-		return fmt.Errorf("error insertando SUPER_ADMIN: %w", err)
+		nextHash = hashed
 	}
 
-	logger.Info("bootstrap_super_admin_created",
-		slog.String("id", createdID.String()),
+	const recoverSQL = `
+		UPDATE usuarios
+		SET email = $2,
+		    nombre_completo = $3,
+		    password_hash = $4,
+		    activo = true,
+		    email_verificado_at = COALESCE(email_verificado_at, NOW())
+		WHERE id = $1`
+
+	if _, updateErr := tx.Exec(opCtx, recoverSQL, existingID, email, nombre, nextHash); updateErr != nil {
+		return fmt.Errorf("error recuperando cuenta SUPER_ADMIN: %w", updateErr)
+	}
+
+	if commitErr := tx.Commit(opCtx); commitErr != nil {
+		return fmt.Errorf("error confirmando recuperación de SUPER_ADMIN: %w", commitErr)
+	}
+
+	logger.Info("bootstrap_super_admin_recovered",
+		slog.String("id", existingID.String()),
 		slog.String("email", email),
+		slog.Bool("reactivated", !existingActivo),
+		slog.Bool("password_updated", passwordOutdated),
+		slog.Bool("name_updated", nameOutdated),
 	)
 	return nil
 }

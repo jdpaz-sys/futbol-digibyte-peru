@@ -8,6 +8,8 @@ export type EstadoSuscripcion =
   | "VENCIDA"
   | "SUSPENDIDA";
 
+export type EstadoHistorialSuscripcion = EstadoSuscripcion | "CANCELADA";
+
 export interface Plan {
   id: string;
   codigo: string;
@@ -73,7 +75,6 @@ export interface CreateDuenoInput {
   email: string;
   password: string;
   nombre_completo: string;
-  nombre?: string;
   telefono: string;
 }
 
@@ -136,7 +137,7 @@ export interface SuscripcionHistorialItem {
   monto_cobrado: number;
   metodo_pago_saas: string | null;
   referencia_pago: string | null;
-  estado: EstadoSuscripcion;
+  estado: EstadoHistorialSuscripcion;
   inicio_at: string;
   fin_at: string;
   registrado_por: string;

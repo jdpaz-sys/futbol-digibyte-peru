@@ -11,6 +11,7 @@ import {
   getCachedData,
   setCachedData,
   subscribeCache,
+  subscribeInvalidation,
 } from "@/webapp/api/cache";
 import { ApiClientError, isAbortError } from "@/webapp/types/api";
 
@@ -33,7 +34,7 @@ export function useSwrResource<T>(
 ): UseSwrResourceResult<T> {
   const { enabled = true } = options;
   const fetcherRef = useRef(fetcher);
-  const manualAbortRef = useRef<AbortController | null>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => subscribeCache(key, onStoreChange),
@@ -51,12 +52,53 @@ export function useSwrResource<T>(
     fetcherRef.current = fetcher;
   }, [fetcher]);
 
-  useEffect(() => {
+  const revalidate = useCallback(async () => {
     if (!enabled) {
       return;
     }
-
+    activeAbortRef.current?.abort();
     const controller = new AbortController();
+    activeAbortRef.current = controller;
+    setIsValidating(true);
+
+    try {
+      const fresh = await fetcherRef.current(controller.signal);
+      if (controller.signal.aborted) {
+        return;
+      }
+      setCachedData(key, fresh);
+      setError(null);
+    } catch (err: unknown) {
+      if (controller.signal.aborted || isAbortError(err)) {
+        return;
+      }
+      if (err instanceof ApiClientError) {
+        setError(err);
+      } else {
+        setError(
+          new ApiClientError({
+            status: 0,
+            code: "UNKNOWN_ERROR",
+            message: "No se pudo actualizar la información.",
+          })
+        );
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsValidating(false);
+      }
+    }
+  }, [enabled, key]);
+
+  useEffect(() => {
+    if (!enabled) {
+      activeAbortRef.current?.abort();
+      return;
+    }
+
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
 
     const execute = async () => {
       setIsValidating(true);
@@ -91,54 +133,15 @@ export function useSwrResource<T>(
 
     void execute();
 
+    const unsubscribeInvalidation = subscribeInvalidation(key, () => {
+      void revalidate();
+    });
+
     return () => {
-      controller.abort();
+      unsubscribeInvalidation();
+      activeAbortRef.current?.abort();
     };
-  }, [key, enabled]);
-
-  useEffect(() => {
-    return () => {
-      manualAbortRef.current?.abort();
-    };
-  }, []);
-
-  const revalidate = useCallback(async () => {
-    if (!enabled) {
-      return;
-    }
-    manualAbortRef.current?.abort();
-    const controller = new AbortController();
-    manualAbortRef.current = controller;
-    setIsValidating(true);
-
-    try {
-      const fresh = await fetcherRef.current(controller.signal);
-      if (controller.signal.aborted) {
-        return;
-      }
-      setCachedData(key, fresh);
-      setError(null);
-    } catch (err: unknown) {
-      if (controller.signal.aborted || isAbortError(err)) {
-        return;
-      }
-      if (err instanceof ApiClientError) {
-        setError(err);
-      } else {
-        setError(
-          new ApiClientError({
-            status: 0,
-            code: "UNKNOWN_ERROR",
-            message: "No se pudo actualizar la información.",
-          })
-        );
-      }
-    } finally {
-      if (!controller.signal.aborted) {
-        setIsValidating(false);
-      }
-    }
-  }, [enabled, key]);
+  }, [key, enabled, revalidate]);
 
   const effectiveValidating = enabled && isValidating;
   const isLoading =

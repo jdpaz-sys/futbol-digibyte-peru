@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { AdminComplejosPlaceholderView } from "@/webapp/features/admin/AdminComplejosPlaceholderView";
+import { AdminComplejosView } from "@/webapp/features/admin/AdminComplejosView";
 import { RoleGuard } from "@/webapp/features/auth/RoleGuard";
 
 export const metadata: Metadata = {
@@ -13,7 +13,7 @@ export const metadata: Metadata = {
 export default function AdminComplejosPage() {
   return (
     <RoleGuard allowedRoles={["SUPER_ADMIN"]}>
-      <AdminComplejosPlaceholderView />
+      <AdminComplejosView />
     </RoleGuard>
   );
 }

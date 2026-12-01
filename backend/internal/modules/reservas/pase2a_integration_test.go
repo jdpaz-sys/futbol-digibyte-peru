@@ -352,17 +352,18 @@ func TestPase2APostgresReservaYRecepcion(t *testing.T) {
 		slot := day.Add(time.Duration(i+1) * time.Hour)
 		exec(`INSERT INTO reservas (complejo_id, cancha_id, origen, cliente_externo_nombre, estado, rango_horario,
 			precio_base, monto_total, monto_adelanto, saldo_pendiente, saldo_pagado_at)
-			VALUES ($1,$2,'EXTERNA','Cliente prueba',$3,tstzrange($4,$5,'[)'),100,100,25,75,
-				CASE WHEN $3 = 'COMPLETADA' THEN NOW() END)`,
+			VALUES ($1::uuid, $2::uuid, 'EXTERNA', 'Cliente prueba', $3::varchar,
+				tstzrange($4::timestamptz, $5::timestamptz, '[)'),100,100,25,75,
+				CASE WHEN $3::varchar = 'COMPLETADA' THEN NOW() END)`,
 			venue, court, state, slot, slot.Add(time.Hour))
 	}
 	exec(`INSERT INTO reservas (complejo_id, cancha_id, origen, motivo_bloqueo, estado, rango_horario,
 		precio_base, monto_total, monto_adelanto, saldo_pendiente)
-		VALUES ($1,$2,'BLOQUEO_MANTENIMIENTO','Prueba','CONFIRMADA',tstzrange($3,$4,'[)'),100,100,25,75)`,
+		VALUES ($1,$2,'BLOQUEO_MANTENIMIENTO','Prueba','CONFIRMADA',tstzrange($3::timestamptz, $4::timestamptz, '[)'),100,100,25,75)`,
 		venue, court, day.Add(7*time.Hour), day.Add(8*time.Hour))
 	web := id(`INSERT INTO reservas (complejo_id, cancha_id, jugador_id, origen, estado, rango_horario,
 		terminos_aceptados_at, precio_base, monto_total, monto_adelanto, saldo_pendiente, saldo_pagado_at)
-		VALUES ($1,$2,$3,'APP','COMPLETADA',tstzrange($4,$5,'[)'),NOW(),100,100,40,60,NOW()) RETURNING id`,
+		VALUES ($1,$2,$3,'APP','COMPLETADA',tstzrange($4::timestamptz, $5::timestamptz, '[)'),NOW(),100,100,40,60,NOW()) RETURNING id`,
 		venue, court, player, day.Add(9*time.Hour), day.Add(10*time.Hour))
 	exec(`INSERT INTO comprobantes_pago (reserva_id, complejo_id, metodo_pago_id, estado_revision, monto_declarado, monto_conciliado)
 		VALUES ($1,$2,$3,'APROBADO',40,40), ($1,$2,$3,'PENDIENTE',20,20)`, web, venue, method)

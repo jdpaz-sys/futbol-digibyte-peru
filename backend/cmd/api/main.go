@@ -57,10 +57,6 @@ func run() error {
 	}
 	defer pgPool.Close()
 
-	if *seedAdmin {
-		return bootstrapSuperAdmin(rootCtx, pgPool, logger)
-	}
-
 	valkeyClient, err := db.NewValkeyClient(rootCtx, cfg)
 	if err != nil {
 		return err
@@ -70,6 +66,11 @@ func run() error {
 			logger.Warn("valkey_close_error", slog.String("error", closeErr.Error()))
 		}
 	}()
+
+	authRepo := auth.NewRepository(pgPool).WithAccessCache(valkeyClient)
+	if *seedAdmin {
+		return bootstrapSuperAdmin(rootCtx, pgPool, authRepo, logger)
+	}
 
 	rateLimiter := apphttp.NewValkeyRateLimiter(valkeyClient)
 	healthHandler := apphttp.NewHealthHandler(pgPool, valkeyClient, logger)
@@ -88,11 +89,10 @@ func run() error {
 	})
 	geoHandler := geo.NewHandler(geoService, rateLimiter, logger)
 
-	authRepo := auth.NewRepository(pgPool)
 	authSessions := auth.NewValkeySessionStore(valkeyClient)
 	authService := auth.NewService(authRepo, authSessions, cfg.JWTSecret, cfg.JWTAccessTTL, cfg.JWTRefreshTTL).
 		WithLogger(logger)
-	authHandler := auth.NewHandler(authService, rateLimiter, logger)
+	authHandler := auth.NewHandler(authService, rateLimiter, logger).WithHTTPConfig(cfg.AppEnv == "production", cfg.DevRateLimitMultiplier)
 
 	suscripcionesRepo := suscripciones.NewRepository(pgPool)
 	metricasCache := suscripciones.NewValkeyMetricsCache(valkeyClient)
@@ -123,6 +123,7 @@ func run() error {
 	reservasHandler := reservas.NewHandler(reservasService, rateLimiter, logger)
 	expirationWorker := reservas.NewExpirationWorker(reservasRepo, reservas.DefaultWorkerInterval, logger).
 		WithMaintenance(reservasRepo, reservas.DefaultMaintenanceInterval).
+		WithRetencion(reservasRepo, fileStorage).
 		WithPublicCacheInvalidator(geoCache).
 		WithPushDispatcher(pushDispatcher)
 
@@ -130,12 +131,18 @@ func run() error {
 	reportesService := reportes.NewService(reportesRepo)
 	reportesHandler := reportes.NewHandler(reportesService, logger)
 
+	disponibilidad := reservas.NewDisponibilidadUnificada(pgPool, valkeyClient)
 	router := apphttp.NewRouter(apphttp.RouterConfig{
-		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
-		Logger:             logger,
-		HealthHandler:      healthHandler,
-		TokenParser:        authService.ParseAccessToken,
-		TenantChecker:      apphttp.NewPostgresTenantChecker(pgPool),
+		CORSAllowedOrigins:  cfg.CORSAllowedOrigins,
+		Development:         cfg.AppEnv == "development",
+		TrustedProxyCIDRs:   cfg.TrustedProxyCIDRs,
+		RateLimiter:         rateLimiter,
+		RateLimitMultiplier: cfg.DevRateLimitMultiplier,
+		Logger:              logger,
+		HealthHandler:       healthHandler,
+		TokenParser:         authService.ParseAccessToken,
+		ValidateAccess:      authService.ValidateAccess,
+		TenantChecker:       apphttp.NewPostgresTenantChecker(pgPool),
 		MountV1: func(v1 chi.Router) {
 			authHandler.RegisterRoutes(v1)
 		},
@@ -143,17 +150,26 @@ func run() error {
 			geoHandler.RegisterPublicRoutes(public)
 			complejosHandler.RegisterPublicRoutes(public)
 			reservasHandler.RegisterPublicRoutes(public)
+			public.Get("/disponibilidad", disponibilidad.ServeHTTP)
 		},
 		MountAdmin: func(admin chi.Router) {
+			admin.Use(disponibilidad.InvalidateOnMutation)
 			suscripcionesHandler.RegisterAdminRoutes(admin)
 		},
+		MountRecepcionista: func(r chi.Router) {
+			r.Use(disponibilidad.InvalidateOnMutation)
+			reservasHandler.RegisterRecepcionistaRoutes(r)
+		},
 		MountDueno: func(dueno chi.Router) {
+			dueno.Use(disponibilidad.InvalidateOnMutation)
+			authHandler.RegisterRecepcionistasRoutes(dueno, authRepo)
 			complejosHandler.RegisterDuenoRoutes(dueno)
 			geoHandler.RegisterDuenoRoutes(dueno)
 			reservasHandler.RegisterDuenoRoutes(dueno)
 			reportesHandler.RegisterDuenoRoutes(dueno)
 		},
 		MountJugador: func(jugador chi.Router) {
+			jugador.Use(disponibilidad.InvalidateOnMutation)
 			reservasHandler.RegisterJugadorRoutes(jugador)
 		},
 		MountAuthenticated: func(authed chi.Router) {
@@ -165,6 +181,7 @@ func run() error {
 		Addr:              ":" + cfg.Port,
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -227,13 +244,16 @@ func run() error {
 	return nil
 }
 
-func bootstrapSuperAdmin(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error {
+func bootstrapSuperAdmin(ctx context.Context, pool *pgxpool.Pool, repo *auth.PostgresRepository, logger *slog.Logger) error {
 	email := auth.NormalizeEmail(os.Getenv("BOOTSTRAP_ADMIN_EMAIL"))
 	password := os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")
 	nombre := strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_NOMBRE"))
 
 	if !auth.ValidateEmail(email) {
 		return errors.New("BOOTSTRAP_ADMIN_EMAIL es obligatorio y debe tener formato válido")
+	}
+	if password == db.BootstrapAdminPasswordExample {
+		return errors.New("BOOTSTRAP_ADMIN_PASSWORD contiene el valor público de ejemplo")
 	}
 	if passErr := auth.ValidatePassword(password); passErr != "" {
 		return fmt.Errorf("BOOTSTRAP_ADMIN_PASSWORD inválido: %s", passErr)
@@ -276,7 +296,7 @@ func bootstrapSuperAdmin(ctx context.Context, pool *pgxpool.Pool, logger *slog.L
 	)
 
 	if errors.Is(err, pgx.ErrNoRows) {
-		passwordHash, hashErr := auth.HashPassword(password)
+		passwordHash, hashErr := auth.HashPasswordContext(opCtx, password)
 		if hashErr != nil {
 			return fmt.Errorf("error hasheando contraseña de SUPER_ADMIN: %w", hashErr)
 		}
@@ -309,7 +329,7 @@ func bootstrapSuperAdmin(ctx context.Context, pool *pgxpool.Pool, logger *slog.L
 		return fmt.Errorf("conflicto de seguridad: el correo %s pertenece al rol %s y no puede escalarse a SUPER_ADMIN", email, existingRol)
 	}
 
-	passwordMatches, verifyErr := auth.VerifyPassword(password, existingPassHash)
+	passwordMatches, verifyErr := auth.VerifyPasswordContext(opCtx, password, existingPassHash)
 	passwordOutdated := verifyErr != nil || !passwordMatches
 	nameOutdated := existingNombre != nombre
 
@@ -326,7 +346,7 @@ func bootstrapSuperAdmin(ctx context.Context, pool *pgxpool.Pool, logger *slog.L
 
 	nextHash := existingPassHash
 	if passwordOutdated {
-		hashed, hashErr := auth.HashPassword(password)
+		hashed, hashErr := auth.HashPasswordContext(opCtx, password)
 		if hashErr != nil {
 			return fmt.Errorf("error regenerando hash Argon2id de SUPER_ADMIN: %w", hashErr)
 		}
@@ -338,12 +358,17 @@ func bootstrapSuperAdmin(ctx context.Context, pool *pgxpool.Pool, logger *slog.L
 		SET email = $2,
 		    nombre_completo = $3,
 		    password_hash = $4,
+		    session_version = session_version + 1,
 		    activo = true,
 		    email_verificado_at = COALESCE(email_verificado_at, NOW())
 		WHERE id = $1`
 
 	if _, updateErr := tx.Exec(opCtx, recoverSQL, existingID, email, nombre, nextHash); updateErr != nil {
 		return fmt.Errorf("error recuperando cuenta SUPER_ADMIN: %w", updateErr)
+	}
+
+	if err := repo.InvalidateAccessState(opCtx, existingID); err != nil {
+		return err
 	}
 
 	if commitErr := tx.Commit(opCtx); commitErr != nil {

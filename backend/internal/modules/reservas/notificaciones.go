@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -216,16 +215,43 @@ func (r *PostgresRepository) MarkAllNotificacionesLeidas(ctx context.Context, us
 
 // UpsertPushSubscription inserta o actualiza una suscripción Web Push por su endpoint único.
 func (r *PostgresRepository) UpsertPushSubscription(ctx context.Context, usuarioID uuid.UUID, in UpsertPushSubscriptionInput) (PushSubscriptionResponse, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return PushSubscriptionResponse{}, err
+	}
+	defer tx.Rollback(ctx)
+	var lockedUser uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM usuarios WHERE id = $1 FOR UPDATE`, usuarioID).Scan(&lockedUser); err != nil {
+		return PushSubscriptionResponse{}, err
+	}
+	var owner uuid.UUID
+	var active bool
+	err = tx.QueryRow(ctx, `SELECT usuario_id, activa FROM push_subscriptions WHERE endpoint = $1`, in.Endpoint).Scan(&owner, &active)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return PushSubscriptionResponse{}, err
+	}
+	if err == nil && owner != usuarioID {
+		return PushSubscriptionResponse{}, ErrPushEndpointConflict
+	}
+	if !active {
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM push_subscriptions WHERE usuario_id = $1 AND activa`, usuarioID).Scan(&count); err != nil {
+			return PushSubscriptionResponse{}, err
+		}
+		if count >= 5 {
+			return PushSubscriptionResponse{}, ErrPushSubscriptionLimit
+		}
+	}
 	const sql = `
 		INSERT INTO push_subscriptions (usuario_id, endpoint, p256dh, auth, user_agent, activa)
 		VALUES ($1, $2, $3, $4, $5, true)
 		ON CONFLICT (endpoint) DO UPDATE SET
-			usuario_id = EXCLUDED.usuario_id,
 			p256dh = EXCLUDED.p256dh,
 			auth = EXCLUDED.auth,
 			user_agent = EXCLUDED.user_agent,
 			activa = true,
 			updated_at = NOW()
+		WHERE push_subscriptions.usuario_id = EXCLUDED.usuario_id
 		RETURNING id, endpoint, user_agent, activa, ultimo_envio_at, created_at, updated_at`
 
 	var (
@@ -234,7 +260,7 @@ func (r *PostgresRepository) UpsertPushSubscription(ctx context.Context, usuario
 		createdAt     time.Time
 		updatedAt     time.Time
 	)
-	if err := r.pool.QueryRow(ctx, sql,
+	if err := tx.QueryRow(ctx, sql,
 		usuarioID,
 		in.Endpoint,
 		in.P256dh,
@@ -249,7 +275,14 @@ func (r *PostgresRepository) UpsertPushSubscription(ctx context.Context, usuario
 		&createdAt,
 		&updatedAt,
 	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return PushSubscriptionResponse{}, ErrPushEndpointConflict
+		}
 		return PushSubscriptionResponse{}, fmt.Errorf("error guardando suscripción Web Push: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return PushSubscriptionResponse{}, err
 	}
 
 	out.UltimoEnvioAt = toLimaPtr(ultimoEnvioAt)
@@ -329,9 +362,8 @@ func (s *Service) UpsertPushSubscription(ctx context.Context, usuarioID uuid.UUI
 	if endpoint == "" || len(endpoint) > 2048 {
 		fields["endpoint"] = "endpoint es obligatorio y debe ser una URL válida"
 	} else {
-		parsed, err := url.ParseRequestURI(endpoint)
-		if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
-			fields["endpoint"] = "endpoint debe ser una URL http/https válida"
+		if _, err := parsePushEndpoint(endpoint); err != nil {
+			fields["endpoint"] = err.Error()
 		}
 	}
 

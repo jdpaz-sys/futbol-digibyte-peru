@@ -7,11 +7,13 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
@@ -22,13 +24,17 @@ type contextKey string
 const (
 	authUserContextKey contextKey = "fdp_auth_user"
 	tenantIDContextKey contextKey = "fdp_tenant_id"
+	clientIPContextKey contextKey = "fdp_client_ip"
 )
 
 // AuthUser representa la identidad autenticada cargada en context.Context.
 type AuthUser struct {
-	UserID     uuid.UUID
-	Rol        string
-	ComplejoID *uuid.UUID
+	FamilyID                 uuid.UUID
+	IP, UserAgent, RequestID string
+	SessionVersion           int
+	UserID                   uuid.UUID
+	Rol                      string
+	ComplejoID               *uuid.UUID
 }
 
 // TokenParser valida un Access Token JWT y devuelve el usuario autenticado.
@@ -66,7 +72,7 @@ func TenantIDFromContext(ctx context.Context) (uuid.UUID, bool) {
 
 // RequireAuth exige un header Authorization: Bearer <jwt> válido e inyecta
 // {UserID, Rol, ComplejoID} en context.Context.
-func RequireAuth(parseToken TokenParser) func(http.Handler) http.Handler {
+func RequireAuth(parseToken TokenParser, validators ...func(context.Context, AuthUser) error) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if parseToken == nil {
@@ -86,6 +92,16 @@ func RequireAuth(parseToken TokenParser) func(http.Handler) http.Handler {
 				return
 			}
 
+			for _, validate := range validators {
+				if validate != nil && validate(r.Context(), user) != nil {
+					WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Sesión inválida o revocada")
+					return
+				}
+			}
+			if user.Rol == RoleSuperAdmin {
+				user.IP, user.UserAgent = ClientIP(r), r.UserAgent()
+				user.RequestID = chimw.GetReqID(r.Context())
+			}
 			ctx := WithAuthUser(r.Context(), user)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
@@ -188,6 +204,13 @@ func RequireTenant(checkOwnership TenantOwnershipChecker) func(http.Handler) htt
 				ctx = WithTenantID(ctx, verified)
 				next.ServeHTTP(w, r.WithContext(ctx))
 
+			case RoleRecepcionista:
+				if user.ComplejoID == nil || (explicitID != nil && *explicitID != *user.ComplejoID) {
+					WriteError(w, http.StatusForbidden, "TENANT_FORBIDDEN", "No tienes acceso a este complejo deportivo")
+					return
+				}
+				next.ServeHTTP(w, r.WithContext(WithTenantID(r.Context(), *user.ComplejoID)))
+
 			case RoleSuperAdmin:
 				if explicitID == nil {
 					WriteError(w, http.StatusBadRequest, "TENANT_REQUIRED", "Se requiere complejo_id en la ruta o encabezado X-Complejo-ID")
@@ -257,6 +280,10 @@ func (l *ValkeyRateLimiter) Allow(ctx context.Context, key string, limit int, wi
 
 // RateLimit aplica un límite de solicitudes por IP y ámbito usando Valkey.
 func RateLimit(limiter RateLimiter, scope string, limit int, window time.Duration, logger *slog.Logger) func(http.Handler) http.Handler {
+	return RateLimitBy(limiter, scope, limit, window, logger, ClientIP)
+}
+
+func RateLimitBy(limiter RateLimiter, scope string, limit int, window time.Duration, logger *slog.Logger, identity func(*http.Request) string) func(http.Handler) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -268,7 +295,7 @@ func RateLimit(limiter RateLimiter, scope string, limit int, window time.Duratio
 				return
 			}
 
-			clientIP := extractClientIP(r)
+			clientIP := identity(r)
 			key := fmt.Sprintf("ratelimit:%s:%s", scope, clientIP)
 
 			allowed, remaining, retryAfter, err := limiter.Allow(r.Context(), key, limit, window)
@@ -277,7 +304,7 @@ func RateLimit(limiter RateLimiter, scope string, limit int, window time.Duratio
 					slog.String("scope", scope),
 					slog.String("error", err.Error()),
 				)
-				next.ServeHTTP(w, r)
+				WriteError(w, http.StatusServiceUnavailable, "RATE_LIMIT_UNAVAILABLE", "Control de cuota temporalmente no disponible")
 				return
 			}
 
@@ -345,7 +372,10 @@ func extractExplicitComplejoID(r *http.Request) (id *uuid.UUID, conflict bool, e
 	return headerUUID, false, nil
 }
 
-func extractClientIP(r *http.Request) string {
+func ClientIP(r *http.Request) string {
+	if ip, ok := r.Context().Value(clientIPContextKey).(string); ok {
+		return ip
+	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err == nil && host != "" {
 		return host
@@ -355,4 +385,38 @@ func extractClientIP(r *http.Request) string {
 		return "unknown"
 	}
 	return ip
+}
+
+func TrustedClientIP(prefixes []netip.Prefix) func(http.Handler) http.Handler {
+	trusted := func(ip netip.Addr) bool {
+		for _, prefix := range prefixes {
+			if prefix.Contains(ip.Unmap()) {
+				return true
+			}
+		}
+		return false
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			peer, err := netip.ParseAddr(ClientIP(r))
+			if err != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			client := peer.Unmap()
+			if trusted(client) {
+				chain := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+				for i := len(chain) - 1; i >= 0 && trusted(client); i-- {
+					hop, err := netip.ParseAddr(strings.TrimSpace(chain[i]))
+					if err != nil || hop.Zone() != "" {
+						client = peer.Unmap()
+						break
+					}
+					client = hop.Unmap()
+				}
+			}
+			ctx := context.WithValue(r.Context(), clientIPContextKey, client.String())
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
 }

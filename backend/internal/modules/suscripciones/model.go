@@ -86,6 +86,7 @@ type CreateDuenoInput struct {
 
 // CreateComplejoRequest define la carga útil para dar de alta un complejo + DUENO + suscripción inicial.
 type CreateComplejoRequest struct {
+	Motivo           *string          `json:"motivo,omitempty"`
 	Nombre           string           `json:"nombre"`
 	Slug             string           `json:"slug"`
 	Descripcion      *string          `json:"descripcion"`
@@ -188,6 +189,7 @@ type ComplejosListResponse struct {
 
 // RenovarSuscripcionRequest define la carga útil para renovar o asignar un plan SaaS.
 type RenovarSuscripcionRequest struct {
+	Motivo         *string  `json:"motivo,omitempty"`
 	PlanID         string   `json:"plan_id"`
 	MontoCobrado   *float64 `json:"monto_cobrado"`
 	MetodoPagoSaaS *string  `json:"metodo_pago_saas"`

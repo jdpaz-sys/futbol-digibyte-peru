@@ -40,6 +40,7 @@ type Store interface {
 	ListActiveTarifasForDay(ctx context.Context, complejoID, canchaID uuid.UUID, diaSemana int16) ([]TarifaFranja, error)
 	ListOcupacionesRange(ctx context.Context, canchaID uuid.UUID, rangeStart, rangeEnd, now time.Time) ([]OcupacionIntervalo, error)
 	GetCuponByCodigo(ctx context.Context, complejoID uuid.UUID, codigo string) (CuponRecord, error)
+	PlayerRequiresDeposit(context.Context, uuid.UUID, uuid.UUID) (bool, error)
 
 	CreateHoldTx(ctx context.Context, in CreateHoldTxInput) (CreateHoldTxOutput, error)
 	PrecheckUploadComprobante(ctx context.Context, reservaID, jugadorID, metodoPagoID uuid.UUID) (uuid.UUID, error)
@@ -59,6 +60,7 @@ type Store interface {
 	CheckinReservaTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, metodoPagoSaldo string) (DuenoReservaDetail, error)
 	MarkNoShowTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, motivo string) (DuenoReservaDetail, error)
 	CancelReservaJugadorTx(ctx context.Context, jugadorID, reservaID uuid.UUID, motivo string) (JugadorReservaDetail, error)
+	AvisarNoAsistenciaTx(context.Context, uuid.UUID, uuid.UUID, string) (JugadorReservaDetail, error)
 	CancelReservaDuenoTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, motivo string) (DuenoReservaDetail, error)
 	MarkReembolsoResueltoTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, motivo string) (DuenoReservaDetail, error)
 	ReprogramarJugadorTx(ctx context.Context, in ReprogramarTxInput) (JugadorReservaDetail, error)
@@ -94,7 +96,7 @@ func (r *PostgresRepository) GetComplejoBySlug(ctx context.Context, slug string)
 		SELECT
 			id, dueno_id, slug, nombre, publicado,
 			unidad_reserva_min, hold_duracion_min,
-			tipo_adelanto, valor_adelanto::float8,
+			modalidad_pago, exigir_adelanto_si_4_faltas, tipo_adelanto, valor_adelanto::float8,
 			horas_min_cancelacion, terminos_reserva,
 			estado_suscripcion, suscripcion_vence_at
 		FROM complejos
@@ -109,6 +111,8 @@ func (r *PostgresRepository) GetComplejoBySlug(ctx context.Context, slug string)
 		&c.Publicado,
 		&c.UnidadReservaMin,
 		&c.HoldDuracionMin,
+		&c.ModalidadPago,
+		&c.ExigirAdelantoSi4Faltas,
 		&c.TipoAdelanto,
 		&c.ValorAdelanto,
 		&c.HorasMinCancelacion,
@@ -144,7 +148,7 @@ func (r *PostgresRepository) ListOcupacionesRange(ctx context.Context, canchaID 
 		WHERE cancha_id = $1
 		  AND rango_horario && tstzrange($2::timestamptz, $3::timestamptz, '[)')
 		  AND (
-			estado IN ('POR_VALIDAR', 'CONFIRMADA')
+			estado IN ('POR_VALIDAR', 'CONFIRMADA', 'COMPLETADA')
 			OR (estado = 'PENDIENTE_PAGO' AND hold_expira_at > $4::timestamptz)
 		  )
 		ORDER BY lower(rango_horario) ASC`
@@ -227,6 +231,15 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 		cuponPtr = &cuponRec
 	}
 
+	if complejo.ExigirAdelantoSi4Faltas {
+		forced, err := playerRequiresDeposit(ctx, tx, in.JugadorID, complejo.ID)
+		if err != nil {
+			return CreateHoldTxOutput{}, err
+		}
+		if forced {
+			complejo.ModalidadPago = "CON_ADELANTO"
+		}
+	}
 	pricing, err := CalculatePricing(complejo, cancha.ID, horario, tarifas, in.Inicio, in.Fin, cuponPtr, dbNow)
 	if err != nil {
 		return CreateHoldTxOutput{}, err
@@ -261,6 +274,10 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 		return CreateHoldTxOutput{}, err
 	}
 
+	estado := EstadoPorValidar
+	if pricing.MontoAdelanto > 0 {
+		estado = EstadoPendientePago
+	}
 	const insertReservaSQL = `
 		INSERT INTO reservas (
 			complejo_id,
@@ -277,12 +294,13 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 			monto_adelanto,
 			saldo_pendiente,
 			terminos_aceptados_at,
-			hold_expira_at
+			hold_expira_at,
+			por_validar_desde
 		)
 		VALUES (
 			$1, $2, $3, $3, 'APP',
 			tstzrange($4::timestamptz, $5::timestamptz, '[)'),
-			'PENDIENTE_PAGO',
+			$14,
 			$6,
 			$7::numeric(10,2),
 			$8::numeric(10,2),
@@ -290,7 +308,8 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 			$10::numeric(10,2),
 			$11::numeric(10,2),
 			$12::timestamptz,
-			$12::timestamptz + make_interval(mins => $13::integer)
+			CASE WHEN $14 = 'PENDIENTE_PAGO' THEN $12::timestamptz + make_interval(mins => $13::integer) END,
+			CASE WHEN $14 = 'POR_VALIDAR' THEN $12::timestamptz END
 		)
 		RETURNING
 			id,
@@ -304,7 +323,7 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 		reservaID           uuid.UUID
 		inicioDB, finDB     time.Time
 		terminosAceptadosAt time.Time
-		holdExpiraAt        time.Time
+		holdExpiraAt        *time.Time
 		createdAt           time.Time
 	)
 
@@ -322,6 +341,7 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 		formatDecimal(pricing.SaldoPendiente),
 		dbNow,
 		int(complejo.HoldDuracionMin),
+		estado,
 	).Scan(
 		&reservaID,
 		&inicioDB,
@@ -347,27 +367,42 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 			motivo
 		)
 		VALUES (
-			$1, $2, $3, NULL, 'PENDIENTE_PAGO', $4,
+			$1, $2, $3, NULL, $9, $4,
 			tstzrange($5::timestamptz, $6::timestamptz, '[)'),
 			$7, $8
 		)`
 
+	auditAction, auditReason := AccionHoldCreado, "Bloqueo temporal creado por jugador tras aceptar términos de reserva"
+	if estado == EstadoPorValidar {
+		auditAction, auditReason = "SOLICITUD_CREADA", "Solicitud sin adelanto pendiente de revisión"
+		if err := insertNotificacionTx(ctx, tx, complejo.DuenoID, &complejo.ID, &reservaID,
+			"RESERVA_POR_VALIDAR", "Nueva reserva por validar", "Tienes una solicitud de reserva sin adelanto para revisar."); err != nil {
+			return CreateHoldTxOutput{}, err
+		}
+	}
 	if _, err := tx.Exec(ctx, insertAuditSQL,
 		reservaID,
 		complejo.ID,
-		AccionHoldCreado,
+		auditAction,
 		cancha.ID,
 		inicioDB,
 		finDB,
 		in.JugadorID,
-		"Bloqueo temporal creado por jugador tras aceptar términos de reserva",
+		auditReason,
+		estado,
 	); err != nil {
 		return CreateHoldTxOutput{}, fmt.Errorf("error registrando auditoría de hold: %w", err)
 	}
 
-	metodos, err := listActiveMetodosPagoPublico(ctx, tx, complejo.ID)
-	if err != nil {
-		return CreateHoldTxOutput{}, err
+	var metodos []MetodoPagoPublico
+	if estado == EstadoPendientePago {
+		metodos, err = listActiveMetodosPagoPublico(ctx, tx, complejo.ID)
+		if err != nil {
+			return CreateHoldTxOutput{}, err
+		}
+		if len(metodos) == 0 {
+			return CreateHoldTxOutput{}, ErrComplejoNoDisponible
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -382,7 +417,8 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 		CanchaNombre:        cancha.Nombre,
 		JugadorID:           in.JugadorID,
 		Origen:              OrigenApp,
-		Estado:              EstadoPendientePago,
+		Estado:              estado,
+		ModalidadPago:       pricing.ModalidadPago,
 		Inicio:              inicioDB.In(limaLocation),
 		Fin:                 finDB.In(limaLocation),
 		DuracionMin:         pricing.DuracionMin,
@@ -393,8 +429,11 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 		MontoAdelanto:       pricing.MontoAdelanto,
 		SaldoPendiente:      pricing.SaldoPendiente,
 		TerminosAceptadosAt: terminosAceptadosAt.In(limaLocation),
-		HoldExpiraAt:        holdExpiraAt.In(limaLocation),
 		CreatedAt:           createdAt.In(limaLocation),
+	}
+
+	if holdExpiraAt != nil {
+		resumen.HoldExpiraAt = holdExpiraAt.In(limaLocation)
 	}
 
 	return CreateHoldTxOutput{
@@ -403,6 +442,21 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 		MetodosPago: metodos,
 		ServerNow:   dbNow,
 	}, nil
+}
+
+func (r *PostgresRepository) PlayerRequiresDeposit(ctx context.Context, jugadorID, complejoID uuid.UUID) (bool, error) {
+	return playerRequiresDeposit(ctx, r.pool, jugadorID, complejoID)
+}
+
+func playerRequiresDeposit(ctx context.Context, q dbQuerier, jugadorID, complejoID uuid.UUID) (bool, error) {
+	var required bool
+	err := q.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM jugador_faltas_complejo f
+		WHERE f.jugador_id = $1 AND f.complejo_id = $2 AND f.faltas_count >= 4
+		  AND EXISTS (SELECT 1 FROM metodos_pago_complejo m WHERE m.complejo_id = $2 AND m.activo
+		              AND m.tipo IN ('YAPE', 'PLIN', 'TRANSFERENCIA'))
+	)`, jugadorID, complejoID).Scan(&required)
+	return required, err
 }
 
 // PrecheckUploadComprobante verifica titularidad, vigencia del Hold y método de pago manual
@@ -466,6 +520,7 @@ func (r *PostgresRepository) RegisterComprobanteTx(ctx context.Context, params R
 			upper(r.rango_horario),
 			c.dueno_id,
 			ca.nombre,
+			r.monto_adelanto::float8,
 			NOW()
 		FROM reservas r
 		INNER JOIN complejos c ON c.id = r.complejo_id
@@ -484,6 +539,7 @@ func (r *PostgresRepository) RegisterComprobanteTx(ctx context.Context, params R
 		duenoID      uuid.UUID
 		canchaNombre string
 		dbNow        time.Time
+		adelanto     float64
 	)
 
 	if err := tx.QueryRow(ctx, lockReservaSQL, params.ReservaID).Scan(
@@ -496,6 +552,7 @@ func (r *PostgresRepository) RegisterComprobanteTx(ctx context.Context, params R
 		&finDB,
 		&duenoID,
 		&canchaNombre,
+		&adelanto,
 		&dbNow,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -511,6 +568,9 @@ func (r *PostgresRepository) RegisterComprobanteTx(ctx context.Context, params R
 		return UploadComprobanteResponse{}, err
 	}
 
+	if toCents(adelanto) != toCents(params.MontoDeclarado) {
+		return UploadComprobanteResponse{}, ErrMontoNoConciliado
+	}
 	metodoTipo, err := getActiveManualMetodoPago(ctx, tx, complejoID, params.MetodoPagoID)
 	if err != nil {
 		return UploadComprobanteResponse{}, err
@@ -524,11 +584,11 @@ func (r *PostgresRepository) RegisterComprobanteTx(ctx context.Context, params R
 			metodo_pago_id,
 			es_automatico,
 			estado_revision,
-			monto_declarado,
+			monto_declarado, monto_conciliado,
 			codigo_operacion,
 			evidencia_storage_key
 		)
-		VALUES ($1, $2, $3, $4, false, 'PENDIENTE', $5::numeric(10,2), $6, $7)
+		VALUES ($1, $2, $3, $4, false, 'PENDIENTE', $5::numeric(10,2), $5::numeric(10,2), $6, $7)
 		RETURNING created_at`
 
 	var compCreatedAt time.Time
@@ -627,6 +687,7 @@ func (r *PostgresRepository) RegisterComprobanteTx(ctx context.Context, params R
 	}
 
 	codOp := params.CodigoOperacion
+	montoConciliado := fromCents(toCents(params.MontoDeclarado))
 	evidenciaEndpoint := BuildEvidenciaEndpoint(params.ComprobanteID)
 
 	return UploadComprobanteResponse{
@@ -640,7 +701,8 @@ func (r *PostgresRepository) RegisterComprobanteTx(ctx context.Context, params R
 			MetodoPagoTipo:    metodoTipo,
 			EsAutomatico:      false,
 			EstadoRevision:    RevisionPendiente,
-			MontoDeclarado:    fromCents(toCents(params.MontoDeclarado)),
+			MontoDeclarado:    montoConciliado,
+			MontoConciliado:   &montoConciliado,
 			CodigoOperacion:   &codOp,
 			EvidenciaEndpoint: &evidenciaEndpoint,
 			CreatedAt:         compCreatedAt.In(limaLocation),
@@ -921,7 +983,7 @@ func (r *PostgresRepository) GetComprobanteAccess(ctx context.Context, comproban
 			cp.complejo_id,
 			r.jugador_id,
 			c.dueno_id,
-			cp.evidencia_storage_key
+			cp.evidencia_storage_key, r.estado
 		FROM comprobantes_pago cp
 		INNER JOIN reservas r ON r.id = cp.reserva_id
 		INNER JOIN complejos c ON c.id = cp.complejo_id
@@ -935,6 +997,7 @@ func (r *PostgresRepository) GetComprobanteAccess(ctx context.Context, comproban
 		&rec.JugadorID,
 		&rec.DuenoID,
 		&rec.EvidenciaStorageKey,
+		&rec.ReservaEstado,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ComprobanteAccessRecord{}, ErrComprobanteNotFound
@@ -1154,7 +1217,7 @@ func getComplejoByID(ctx context.Context, q dbQuerier, complejoID uuid.UUID) (Co
 		SELECT
 			id, dueno_id, slug, nombre, publicado,
 			unidad_reserva_min, hold_duracion_min,
-			tipo_adelanto, valor_adelanto::float8,
+			modalidad_pago, exigir_adelanto_si_4_faltas, tipo_adelanto, valor_adelanto::float8,
 			horas_min_cancelacion, terminos_reserva,
 			estado_suscripcion, suscripcion_vence_at
 		FROM complejos
@@ -1169,6 +1232,8 @@ func getComplejoByID(ctx context.Context, q dbQuerier, complejoID uuid.UUID) (Co
 		&c.Publicado,
 		&c.UnidadReservaMin,
 		&c.HoldDuracionMin,
+		&c.ModalidadPago,
+		&c.ExigirAdelantoSi4Faltas,
 		&c.TipoAdelanto,
 		&c.ValorAdelanto,
 		&c.HorasMinCancelacion,
@@ -1309,7 +1374,7 @@ func listActiveMetodosPagoPublico(ctx context.Context, q dbQuerier, complejoID u
 			id, tipo, etiqueta, titular, entidad_financiera,
 			numero_destino, cci, qr_url, llave_publica, instrucciones
 		FROM metodos_pago_complejo
-		WHERE complejo_id = $1 AND activo = true
+		WHERE complejo_id = $1 AND activo = true AND tipo IN ('YAPE', 'PLIN', 'TRANSFERENCIA')
 		ORDER BY created_at ASC, id ASC`
 
 	rows, err := q.Query(ctx, query, complejoID)
@@ -1373,7 +1438,7 @@ func listComprobantesByReserva(ctx context.Context, q dbQuerier, reservaID uuid.
 			mp.tipo,
 			cp.es_automatico,
 			cp.estado_revision,
-			cp.monto_declarado::float8,
+			cp.monto_declarado::float8, cp.monto_conciliado::float8, cp.imagen_purgada_at,
 			cp.codigo_operacion,
 			(cp.evidencia_storage_key IS NOT NULL AND btrim(cp.evidencia_storage_key) <> '') AS tiene_evidencia,
 			cp.validado_at,
@@ -1406,6 +1471,8 @@ func listComprobantesByReserva(ctx context.Context, q dbQuerier, reservaID uuid.
 			&c.EsAutomatico,
 			&c.EstadoRevision,
 			&c.MontoDeclarado,
+			&c.MontoConciliado,
+			&c.ImagenPurgadaAt,
 			&c.CodigoOperacion,
 			&tieneEvidencia,
 			&validadoAt,
@@ -1418,6 +1485,7 @@ func listComprobantesByReserva(ctx context.Context, q dbQuerier, reservaID uuid.
 			ep := BuildEvidenciaEndpoint(c.ID)
 			c.EvidenciaEndpoint = &ep
 		}
+		c.ImagenPurgadaAt = toLimaPtr(c.ImagenPurgadaAt)
 		c.ValidadoAt = toLimaPtr(validadoAt)
 		c.CreatedAt = createdAt.In(limaLocation)
 		out = append(out, c)

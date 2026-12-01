@@ -8,12 +8,13 @@ import (
 )
 
 var (
-	ErrEmailAlreadyExists     = errors.New("el correo electrónico ya está registrado")
-	ErrInvalidCredentials     = errors.New("credenciales inválidas")
-	ErrInvalidCurrentPassword = errors.New("la contraseña actual es incorrecta")
-	ErrAccountInactive        = errors.New("la cuenta se encuentra desactivada")
-	ErrInvalidToken           = errors.New("token inválido o expirado")
-	ErrUserNotFound           = errors.New("usuario no encontrado")
+	ErrEmailAlreadyExists      = errors.New("el correo electrónico ya está registrado")
+	ErrInvalidCredentials      = errors.New("credenciales inválidas")
+	ErrInvalidCurrentPassword  = errors.New("la contraseña actual es incorrecta")
+	ErrAccountInactive         = errors.New("la cuenta se encuentra desactivada")
+	ErrSessionStateUnavailable = errors.New("estado de sesión temporalmente no disponible")
+	ErrInvalidToken            = errors.New("token inválido o expirado")
+	ErrUserNotFound            = errors.New("usuario no encontrado")
 )
 
 // ValidationError agrupa errores de validación de entrada por campo.
@@ -28,6 +29,7 @@ func (e *ValidationError) Error() string {
 
 // User mapea la tabla usuarios respetando exactamente sus columnas y nulabilidad.
 type User struct {
+	SessionVersion    int
 	ID                uuid.UUID  `json:"id"`
 	Rol               string     `json:"rol"`
 	Email             string     `json:"email"`
@@ -96,11 +98,12 @@ type LogoutRequest struct {
 
 // AuthTokensResponse devuelve el par de tokens y el perfil autenticado.
 type AuthTokensResponse struct {
-	AccessToken  string      `json:"access_token"`
-	RefreshToken string      `json:"refresh_token"`
-	TokenType    string      `json:"token_type"`
-	ExpiresIn    int64       `json:"expires_in"`
-	User         UserProfile `json:"user"`
+	AccessToken   string      `json:"access_token"`
+	RefreshToken  string      `json:"-"`
+	RefreshMaxAge int         `json:"-"`
+	TokenType     string      `json:"token_type"`
+	ExpiresIn     int64       `json:"expires_in"`
+	User          UserProfile `json:"user"`
 }
 
 // RegisterResponse envuelve el perfil recién registrado.

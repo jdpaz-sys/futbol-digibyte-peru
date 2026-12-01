@@ -98,6 +98,7 @@ type fakePushSubRecord struct {
 }
 
 type fakeStore struct {
+	forceDeposit  bool
 	mu            sync.Mutex
 	now           time.Time
 	complejos     map[uuid.UUID]ComplejoContext
@@ -1357,4 +1358,12 @@ func buildMultipartComprobanteRequest(
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/jugador/reservas/"+reservaID.String()+"/comprobante", &body)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	return req
+}
+
+func (f *fakeStore) PlayerRequiresDeposit(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	return f.forceDeposit, nil
+}
+
+func (f *fakeStore) AvisarNoAsistenciaTx(ctx context.Context, jugadorID, reservaID uuid.UUID, motivo string) (JugadorReservaDetail, error) {
+	return f.CancelReservaJugadorTx(ctx, jugadorID, reservaID, motivo)
 }

@@ -37,29 +37,24 @@ func (r *PostgresRepository) GetPeriodoAggregates(ctx context.Context, complejoI
 	// 1. Finanzas del periodo
 	const finanzasSQL = `
 		SELECT
-			COALESCE(SUM(CASE
-				WHEN origen = 'BLOQUEO_MANTENIMIENTO' THEN 0
-				WHEN estado = 'COMPLETADA' THEN monto_total
-				WHEN estado IN ('CONFIRMADA', 'NO_SHOW') THEN monto_adelanto
-				ELSE 0
-			END), 0)::float8 AS ingresos_confirmados_total,
-			COALESCE(SUM(CASE
-				WHEN origen <> 'BLOQUEO_MANTENIMIENTO' AND estado IN ('CONFIRMADA', 'COMPLETADA', 'NO_SHOW') THEN monto_adelanto
-				ELSE 0
-			END), 0)::float8 AS adelantos_cobrados,
-			COALESCE(SUM(CASE
-				WHEN origen <> 'BLOQUEO_MANTENIMIENTO' AND estado = 'COMPLETADA' THEN (monto_total - monto_adelanto)
-				ELSE 0
-			END), 0)::float8 AS saldos_cobrados,
-			COALESCE(SUM(CASE
-				WHEN origen <> 'BLOQUEO_MANTENIMIENTO' AND estado = 'CONFIRMADA' THEN saldo_pendiente
-				ELSE 0
-			END), 0)::float8 AS saldos_pendientes_por_cobrar,
-			COUNT(*) FILTER (WHERE reembolso_pendiente = true)::int AS reembolsos_pendientes_count
-		FROM reservas
-		WHERE complejo_id = $1
-		  AND lower(rango_horario) >= $2::timestamptz
-		  AND lower(rango_horario) < $3::timestamptz`
+			COALESCE(SUM(p.adelanto + s.saldo), 0)::float8,
+			COALESCE(SUM(p.adelanto), 0)::float8,
+			COALESCE(SUM(s.saldo), 0)::float8,
+			COALESCE(SUM(r.saldo_pendiente) FILTER (
+				WHERE r.estado = 'CONFIRMADA' AND r.origen <> 'BLOQUEO_MANTENIMIENTO'), 0)::float8,
+			COUNT(*) FILTER (WHERE r.reembolso_pendiente)::int
+		FROM reservas r
+		CROSS JOIN LATERAL (
+			SELECT COALESCE(SUM(c.monto_conciliado), 0) AS adelanto FROM comprobantes_pago c
+			WHERE c.reserva_id = r.id AND c.estado_revision = 'APROBADO'
+		) p
+		CROSS JOIN LATERAL (
+			SELECT CASE WHEN r.estado = 'COMPLETADA' AND r.saldo_pagado_at IS NOT NULL
+			    THEN r.saldo_pendiente ELSE 0 END AS saldo
+		) s
+		WHERE r.complejo_id = $1
+		  AND lower(r.rango_horario) >= $2::timestamptz
+		  AND lower(r.rango_horario) < $3::timestamptz`
 
 	if err := r.pool.QueryRow(ctx, finanzasSQL, complejoID, rangeStart, rangeEnd).Scan(
 		&agg.Finanzas.IngresosConfirmadosTotal,

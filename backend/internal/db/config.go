@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 )
 
 const (
+	BootstrapAdminPasswordExample     = "change_me_super_admin_2026"
 	minJWTSecretLength                = 32
 	credentialsEncryptionKeyBytes     = 32
 	credentialsEncryptionKeyHexLength = credentialsEncryptionKeyBytes * 2
@@ -34,6 +36,8 @@ type Config struct {
 	JWTRefreshTTL            time.Duration
 	CredentialsEncryptionKey []byte
 	CORSAllowedOrigins       []string
+	TrustedProxyCIDRs        []netip.Prefix
+	DevRateLimitMultiplier   int
 	GeocoderBaseURL          string
 	GeocoderUserAgent        string
 	UploadDir                string
@@ -53,6 +57,9 @@ func LoadConfig() (Config, error) {
 	var errs []string
 
 	appEnv := getEnvOrDefault("APP_ENV", "development")
+	if appEnv != "development" && appEnv != "production" {
+		errs = append(errs, "APP_ENV debe ser development o production")
+	}
 
 	port := getEnvOrDefault("PORT", "8080")
 	if portNum, err := strconv.Atoi(port); err != nil || portNum < 1 || portNum > 65535 {
@@ -95,6 +102,8 @@ func LoadConfig() (Config, error) {
 	jwtSecret := os.Getenv("JWT_SECRET")
 	if strings.TrimSpace(jwtSecret) == "" {
 		errs = append(errs, "JWT_SECRET es obligatoria")
+	} else if jwtSecret == "replace_with" || jwtSecret == "replace_with_at_least_32_random_characters_secret_key" {
+		errs = append(errs, "JWT_SECRET contiene el valor público de ejemplo")
 	} else if len(jwtSecret) < minJWTSecretLength {
 		errs = append(errs, fmt.Sprintf("JWT_SECRET debe tener al menos %d caracteres", minJWTSecretLength))
 	}
@@ -113,6 +122,8 @@ func LoadConfig() (Config, error) {
 	var credentialsEncryptionKey []byte
 	if rawEncKey == "" {
 		errs = append(errs, "CREDENTIALS_ENCRYPTION_KEY es obligatoria")
+	} else if strings.EqualFold(rawEncKey, strings.Repeat("0123456789abcdef", 4)) || rawEncKey == strings.Repeat("0", 64) {
+		errs = append(errs, "CREDENTIALS_ENCRYPTION_KEY contiene una clave pública de ejemplo")
 	} else if len(rawEncKey) != credentialsEncryptionKeyHexLength {
 		errs = append(errs, fmt.Sprintf("CREDENTIALS_ENCRYPTION_KEY debe tener exactamente %d caracteres hexadecimales (32 bytes)", credentialsEncryptionKeyHexLength))
 	} else {
@@ -124,9 +135,41 @@ func LoadConfig() (Config, error) {
 		}
 	}
 
-	corsOrigins := parseCSVEnv("CORS_ALLOWED_ORIGINS", []string{"http://localhost:3000"})
+	var defaultOrigins []string
+	if appEnv == "development" {
+		defaultOrigins = []string{"http://localhost:3000"}
+	}
+	corsOrigins := parseCSVEnv("CORS_ALLOWED_ORIGINS", defaultOrigins)
 	if len(corsOrigins) == 0 {
 		errs = append(errs, "CORS_ALLOWED_ORIGINS debe incluir al menos un origen permitido")
+	}
+
+	for _, origin := range corsOrigins {
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+			u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(origin, "*#") {
+			errs = append(errs, "CORS_ALLOWED_ORIGINS requiere orígenes HTTP/HTTPS explícitos")
+		}
+	}
+	var trustedProxyCIDRs []netip.Prefix
+	for _, value := range parseCSVEnv("TRUSTED_PROXY_CIDRS", nil) {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil {
+			errs = append(errs, "TRUSTED_PROXY_CIDRS contiene un CIDR inválido")
+			continue
+		}
+		trustedProxyCIDRs = append(trustedProxyCIDRs, prefix.Masked())
+	}
+	multiplier := 1
+	if appEnv == "development" {
+		var err error
+		multiplier, err = parseIntEnv("DEV_RATE_LIMIT_MULTIPLIER", 1)
+		if err != nil || multiplier < 1 || multiplier > 20 {
+			errs = append(errs, "DEV_RATE_LIMIT_MULTIPLIER debe estar entre 1 y 20")
+		}
+	}
+	if os.Getenv("BOOTSTRAP_ADMIN_PASSWORD") == BootstrapAdminPasswordExample {
+		errs = append(errs, "BOOTSTRAP_ADMIN_PASSWORD contiene el valor público de ejemplo")
 	}
 
 	geocoderBaseURL := strings.TrimRight(getEnvOrDefault("GEOCODER_BASE_URL", "https://nominatim.openstreetmap.org"), "/")
@@ -165,6 +208,8 @@ func LoadConfig() (Config, error) {
 		JWTRefreshTTL:            refreshTTL,
 		CredentialsEncryptionKey: credentialsEncryptionKey,
 		CORSAllowedOrigins:       corsOrigins,
+		TrustedProxyCIDRs:        trustedProxyCIDRs,
+		DevRateLimitMultiplier:   multiplier,
 		GeocoderBaseURL:          geocoderBaseURL,
 		GeocoderUserAgent:        geocoderUserAgent,
 		UploadDir:                uploadDir,

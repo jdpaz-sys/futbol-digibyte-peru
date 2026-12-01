@@ -19,7 +19,9 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -118,12 +120,22 @@ func NewWebPushDispatcher(cfg WebPushConfig, store PushSubscriptionStore, logger
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: webPushDefaultTimeout}
+		client = &http.Client{
+			Timeout: webPushDefaultTimeout,
+			Transport: &http.Transport{
+				DialContext:         dialPushHost,
+				TLSHandshakeTimeout: 5 * time.Second,
+				IdleConnTimeout:     30 * time.Second,
+				MaxIdleConns:        32,
+			},
+		}
 	}
 
+	configuredClient := *client
+	configuredClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	d := &WebPushDispatcher{
 		store:      store,
-		httpClient: client,
+		httpClient: &configuredClient,
 		logger:     logger,
 		now:        nowFn,
 		sem:        make(chan struct{}, webPushMaxConcurrency),
@@ -181,22 +193,21 @@ func (d *WebPushDispatcher) DispatchAsync(ctx context.Context, msg PushMessage) 
 		d.mu.RUnlock()
 		return
 	}
+	select {
+	case d.sem <- struct{}{}:
+	default:
+		d.mu.RUnlock()
+		return
+	}
 	d.wg.Add(1)
 	d.mu.RUnlock()
 
 	baseCtx := context.WithoutCancel(ctx)
 	go func() {
 		defer d.wg.Done()
-
+		defer func() { <-d.sem }()
 		sendCtx, cancel := context.WithTimeout(baseCtx, webPushDefaultTimeout)
 		defer cancel()
-
-		select {
-		case d.sem <- struct{}{}:
-			defer func() { <-d.sem }()
-		case <-sendCtx.Done():
-			return
-		}
 
 		d.dispatchToUser(sendCtx, msg)
 	}()
@@ -323,8 +334,8 @@ func (d *WebPushDispatcher) sendOne(ctx context.Context, sub PushSubscriptionRec
 }
 
 func (d *WebPushDispatcher) buildVAPIDAuthHeader(endpoint string) (string, error) {
-	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+	parsed, err := parsePushEndpoint(endpoint)
+	if err != nil {
 		return "", errors.New("endpoint push inválido")
 	}
 	aud := parsed.Scheme + "://" + parsed.Host
@@ -340,6 +351,87 @@ func (d *WebPushDispatcher) buildVAPIDAuthHeader(endpoint string) (string, error
 		return "", fmt.Errorf("error firmando JWT VAPID ES256: %w", err)
 	}
 	return fmt.Sprintf("vapid t=%s, k=%s", signed, d.publicKey), nil
+}
+
+func allowedPushHost(host string) bool {
+	host = strings.ToLower(host)
+	if host == "fcm.googleapis.com" || host == "web.push.apple.com" {
+		return true
+	}
+	for _, suffix := range []string{".push.services.mozilla.com", ".notify.windows.com", ".push.apple.com"} {
+		if len(host) > len(suffix) && strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePushEndpoint(endpoint string) (*url.URL, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" ||
+		(u.Port() != "" && u.Port() != "443") || !allowedPushHost(u.Hostname()) {
+		return nil, errors.New("endpoint Web Push requiere un proveedor autorizado por HTTPS en puerto 443")
+	}
+	return u, nil
+}
+
+var blockedPushNetworks = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+}
+
+func publicPushIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	for _, prefix := range blockedPushNetworks {
+		if prefix.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func dialPushHost(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || port != "443" || !allowedPushHost(host) {
+		return nil, errors.New("destino Web Push no autorizado")
+	}
+	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	for _, ip := range addresses {
+		if !publicPushIP(ip) {
+			return nil, errors.New("DNS del proveedor Web Push devolvió una dirección no pública")
+		}
+	}
+	dialer := net.Dialer{Timeout: 4 * time.Second}
+	for _, ip := range addresses {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		err = dialErr
+	}
+	if err == nil {
+		err = errors.New("proveedor Web Push sin direcciones")
+	}
+	return nil, err
 }
 
 // encryptWebPushAES128GCM cifra el payload JSON conforme a RFC 8291 + RFC 8188 (aes128gcm).

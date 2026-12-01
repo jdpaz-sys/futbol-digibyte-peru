@@ -26,6 +26,7 @@ func LimaLocation() *time.Location {
 
 // PricingResult agrupa el cálculo puro y determinístico de precios, cupones y adelanto.
 type PricingResult struct {
+	ModalidadPago     string
 	Inicio            time.Time
 	Fin               time.Time
 	DuracionMin       int
@@ -301,11 +302,18 @@ func CalculatePricing(
 	}
 
 	montoTotalCents := precioBaseCents - descuentoCents
-	adelantoCents := calculateAdelantoCents(montoTotalCents, complejo.TipoAdelanto, complejo.ValorAdelanto)
+	var adelantoCents int64
+	if complejo.ModalidadPago != "SIN_ADELANTO" {
+		adelantoCents = calculateAdelantoCents(montoTotalCents, complejo.TipoAdelanto, complejo.ValorAdelanto)
+	}
+	modalidadPago := "SIN_ADELANTO"
+	if adelantoCents > 0 {
+		modalidadPago = "CON_ADELANTO"
+	}
 	saldoCents := montoTotalCents - adelantoCents
 
 	return PricingResult{
-		Inicio:            dayStart.Add(time.Duration(startMin) * time.Minute),
+		ModalidadPago: modalidadPago, Inicio: dayStart.Add(time.Duration(startMin) * time.Minute),
 		Fin:               dayStart.Add(time.Duration(endMin) * time.Minute),
 		DuracionMin:       endMin - startMin,
 		PrecioBase:        fromCents(precioBaseCents),
@@ -454,7 +462,8 @@ func CalculateExternaPricing(
 	if err != nil {
 		return ExternaPricingResult{}, err
 	}
-	if !inicio.After(now) {
+	if inicio.Before(now) && (inicio.Before(now.Add(-30*time.Minute)) ||
+		inicio.In(limaLocation).Format(time.DateOnly) != now.In(limaLocation).Format(time.DateOnly) || !fin.After(now)) {
 		return ExternaPricingResult{}, ErrSlotEnPasado
 	}
 	if err := ValidateSlotWindow(horario, complejo.UnidadReservaMin, startMin, endMin); err != nil {
@@ -551,8 +560,12 @@ func CalculateReprogramPricing(
 
 	var descuentoCents int64
 	if cupon != nil {
-		if incluyeHoraMuerta && !cupon.AcumulableHoraMuerta {
-			return ReprogramPricingResult{}, ErrCuponNotStackableDeadHour
+		retained := *cupon
+		if retained.UsosActuales > 0 {
+			retained.UsosActuales--
+		}
+		if err := ValidateCuponForPricing(retained, incluyeHoraMuerta, now); err != nil {
+			return ReprogramPricingResult{}, err
 		}
 		switch cupon.TipoDescuento {
 		case TipoPorcentaje:

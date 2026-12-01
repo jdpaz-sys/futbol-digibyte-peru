@@ -122,6 +122,12 @@ var (
 	ErrFileTooLarge              = errors.New("la imagen del comprobante excede el límite máximo de 5 MB")
 	ErrInvalidFileType           = errors.New("el comprobante debe ser una imagen válida en formato JPG, PNG o WEBP")
 	ErrNotificacionNotFound      = errors.New("notificación no encontrada")
+	ErrCheckinTemprano           = errors.New("el check-in se habilita 30 minutos antes del inicio")
+	ErrNoShowFueraVentana        = errors.New("la inasistencia se registra desde el fin del partido hasta 48 horas después")
+	ErrLimiteReprogramaciones    = errors.New("la reserva ya tiene dos reprogramaciones")
+	ErrMontoNoConciliado         = errors.New("el monto declarado debe coincidir con el adelanto requerido")
+	ErrPushEndpointConflict      = errors.New("endpoint Web Push ya asociado")
+	ErrPushSubscriptionLimit     = errors.New("máximo de cinco suscripciones activas")
 	ErrPushSubscriptionNotFound  = errors.New("suscripción Web Push no encontrada")
 )
 
@@ -139,19 +145,21 @@ func (e *ValidationError) Error() string {
 
 // ComplejoContext agrupa las reglas operativas y vigencia de suscripción necesarias para reservar.
 type ComplejoContext struct {
-	ID                  uuid.UUID
-	DuenoID             uuid.UUID
-	Slug                string
-	Nombre              string
-	Publicado           bool
-	UnidadReservaMin    int16
-	HoldDuracionMin     int16
-	TipoAdelanto        string
-	ValorAdelanto       float64
-	HorasMinCancelacion int16
-	TerminosReserva     *string
-	EstadoSuscripcion   string
-	SuscripcionVenceAt  *time.Time
+	ModalidadPago           string
+	ExigirAdelantoSi4Faltas bool
+	ID                      uuid.UUID
+	DuenoID                 uuid.UUID
+	Slug                    string
+	Nombre                  string
+	Publicado               bool
+	UnidadReservaMin        int16
+	HoldDuracionMin         int16
+	TipoAdelanto            string
+	ValorAdelanto           float64
+	HorasMinCancelacion     int16
+	TerminosReserva         *string
+	EstadoSuscripcion       string
+	SuscripcionVenceAt      *time.Time
 }
 
 // CanchaInfo representa una cancha activa del complejo.
@@ -226,6 +234,7 @@ type MetodoPagoPublico struct {
 
 // ComprobanteAccessRecord contiene los metadatos de autorización para servir evidencia privada.
 type ComprobanteAccessRecord struct {
+	ReservaEstado       string
 	ID                  uuid.UUID
 	ReservaID           uuid.UUID
 	ComplejoID          uuid.UUID
@@ -301,6 +310,7 @@ type CuponAplicado struct {
 
 // CotizacionResponse devuelve el cálculo exacto previo al Hold.
 type CotizacionResponse struct {
+	ModalidadPago       string            `json:"modalidad_pago"`
 	ComplejoID          uuid.UUID         `json:"complejo_id"`
 	CanchaID            uuid.UUID         `json:"cancha_id"`
 	Inicio              time.Time         `json:"inicio"`
@@ -336,6 +346,7 @@ type CreateReservaRequest struct {
 
 // ReservaResumen contiene los datos principales de la reserva creada con Hold.
 type ReservaResumen struct {
+	ModalidadPago       string     `json:"modalidad_pago"`
 	ID                  uuid.UUID  `json:"id"`
 	ComplejoID          uuid.UUID  `json:"complejo_id"`
 	ComplejoNombre      string     `json:"complejo_nombre"`
@@ -354,7 +365,7 @@ type ReservaResumen struct {
 	MontoAdelanto       float64    `json:"monto_adelanto"`
 	SaldoPendiente      float64    `json:"saldo_pendiente"`
 	TerminosAceptadosAt time.Time  `json:"terminos_aceptados_at"`
-	HoldExpiraAt        time.Time  `json:"hold_expira_at"`
+	HoldExpiraAt        time.Time  `json:"hold_expira_at,omitzero"`
 	CreatedAt           time.Time  `json:"created_at"`
 }
 
@@ -381,6 +392,9 @@ type UploadComprobanteInput struct {
 
 // ComprobanteInfo representa un comprobante de pago sin exponer rutas físicas ni storage_key.
 type ComprobanteInfo struct {
+	MontoConciliado *float64   `json:"monto_conciliado,omitempty"`
+	ImagenPurgadaAt *time.Time `json:"imagen_purgada_at,omitempty"`
+
 	ID                uuid.UUID  `json:"id"`
 	ReservaID         uuid.UUID  `json:"reserva_id"`
 	MetodoPagoID      uuid.UUID  `json:"metodo_pago_id"`
@@ -472,6 +486,7 @@ type ComplejoRutaInfo struct {
 // JugadorReservaDetail entrega la vista completa de una reserva para el jugador (CU-13).
 // CodigoQR únicamente se expone cuando Estado es CONFIRMADA o COMPLETADA.
 type JugadorReservaDetail struct {
+	DuenoNotificacionID   uuid.UUID           `json:"-"`
 	ID                    uuid.UUID           `json:"id"`
 	JugadorID             uuid.UUID           `json:"jugador_id"`
 	Estado                string              `json:"estado"`
@@ -510,6 +525,7 @@ type JugadorReservaDetail struct {
 
 // ListDuenoReservasFilter filtra la agenda y bandeja de validación del complejo.
 type ListDuenoReservasFilter struct {
+	Historial  bool
 	FechaDesde string
 	FechaHasta string
 	CanchaID   *uuid.UUID
@@ -521,17 +537,20 @@ type ListDuenoReservasFilter struct {
 
 // DuenoReservasQueryParams contiene el rango ya normalizado en America/Lima para consulta SQL.
 type DuenoReservasQueryParams struct {
-	Desde    *time.Time
-	HastaEnd *time.Time
-	CanchaID *uuid.UUID
-	Estado   string
-	Origen   string
-	Limit    int
-	Offset   int
+	Historial bool
+	Desde     *time.Time
+	HastaEnd  *time.Time
+	CanchaID  *uuid.UUID
+	Estado    string
+	Origen    string
+	Limit     int
+	Offset    int
 }
 
 // DuenoReservaItem resume una reserva en la agenda/bandeja de GET /api/v1/dueno/reservas.
 type DuenoReservaItem struct {
+	FaltasComplejo             int              `json:"faltas_complejo"`
+	AlertaFaltas               bool             `json:"alerta_faltas"`
 	ID                         uuid.UUID        `json:"id"`
 	ComplejoID                 uuid.UUID        `json:"complejo_id"`
 	CanchaID                   uuid.UUID        `json:"cancha_id"`

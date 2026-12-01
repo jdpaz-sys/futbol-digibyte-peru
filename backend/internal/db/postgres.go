@@ -22,6 +22,9 @@ func NewPostgresPool(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	poolCfg.MaxConnIdleTime = 5 * time.Minute
 	poolCfg.HealthCheckPeriod = 30 * time.Second
 	poolCfg.ConnConfig.ConnectTimeout = 5 * time.Second
+	poolCfg.ConnConfig.RuntimeParams["statement_timeout"] = "5s"
+	poolCfg.ConnConfig.RuntimeParams["lock_timeout"] = "2s"
+	poolCfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "10s"
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {

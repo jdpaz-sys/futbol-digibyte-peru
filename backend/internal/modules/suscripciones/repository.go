@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/db"
+
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -40,6 +42,14 @@ func NewRepository(pool *pgxpool.Pool) *PostgresRepository {
 }
 
 func (r *PostgresRepository) CreatePlan(ctx context.Context, p Plan) (Plan, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Plan{}, err
+	}
+	defer tx.Rollback(ctx)
+	if err := db.SetAdminAuditContext(ctx, tx, nil); err != nil {
+		return Plan{}, err
+	}
 	const query = `
 		INSERT INTO planes_suscripcion (
 			codigo, nombre, periodicidad, unidad_duracion, cantidad_duracion,
@@ -50,7 +60,7 @@ func (r *PostgresRepository) CreatePlan(ctx context.Context, p Plan) (Plan, erro
 		          precio::float8, descripcion, activo, created_at, updated_at`
 
 	var out Plan
-	err := r.pool.QueryRow(ctx, query,
+	err = tx.QueryRow(ctx, query,
 		p.Codigo,
 		p.Nombre,
 		p.Periodicidad,
@@ -75,7 +85,7 @@ func (r *PostgresRepository) CreatePlan(ctx context.Context, p Plan) (Plan, erro
 	if err != nil {
 		return Plan{}, mapPgError(err)
 	}
-	return out, nil
+	return out, tx.Commit(ctx)
 }
 
 func (r *PostgresRepository) ListPlanes(ctx context.Context, activo *bool) ([]Plan, error) {
@@ -123,6 +133,14 @@ func (r *PostgresRepository) GetPlanByID(ctx context.Context, id uuid.UUID) (Pla
 }
 
 func (r *PostgresRepository) UpdatePlan(ctx context.Context, p Plan) (Plan, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Plan{}, err
+	}
+	defer tx.Rollback(ctx)
+	if err := db.SetAdminAuditContext(ctx, tx, nil); err != nil {
+		return Plan{}, err
+	}
 	const query = `
 		UPDATE planes_suscripcion
 		SET nombre = $2,
@@ -134,7 +152,7 @@ func (r *PostgresRepository) UpdatePlan(ctx context.Context, p Plan) (Plan, erro
 		          precio::float8, descripcion, activo, created_at, updated_at`
 
 	var out Plan
-	err := r.pool.QueryRow(ctx, query,
+	err = tx.QueryRow(ctx, query,
 		p.ID,
 		p.Nombre,
 		formatDecimal(p.Precio),
@@ -159,7 +177,7 @@ func (r *PostgresRepository) UpdatePlan(ctx context.Context, p Plan) (Plan, erro
 		}
 		return Plan{}, mapPgError(err)
 	}
-	return out, nil
+	return out, tx.Commit(ctx)
 }
 
 func (r *PostgresRepository) CreateComplejoWithOwner(ctx context.Context, params CreateComplejoParams) (ComplejoDetalleResponse, error) {
@@ -168,6 +186,9 @@ func (r *PostgresRepository) CreateComplejoWithOwner(ctx context.Context, params
 		return ComplejoDetalleResponse{}, fmt.Errorf("error iniciando transacción de alta de complejo: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := db.SetAdminAuditContext(ctx, tx, params.Observaciones); err != nil {
+		return ComplejoDetalleResponse{}, err
+	}
 
 	plan, err := getPlanByIDQuerier(ctx, tx, params.PlanID)
 	if err != nil {
@@ -198,6 +219,13 @@ func (r *PostgresRepository) CreateComplejoWithOwner(ctx context.Context, params
 	montoCobrado := plan.Precio
 	if params.MontoCobrado != nil {
 		montoCobrado = *params.MontoCobrado
+	}
+	if formatDecimal(montoCobrado) != formatDecimal(plan.Precio) &&
+		(params.Observaciones == nil || strings.TrimSpace(*params.Observaciones) == "") {
+		return ComplejoDetalleResponse{}, &ValidationError{
+			Message: "Registra el motivo del importe distinto al precio del plan",
+			Fields:  map[string]string{"observaciones": "Indica el motivo de la diferencia"},
+		}
 	}
 
 	var duenoID uuid.UUID
@@ -397,6 +425,9 @@ func (r *PostgresRepository) RenovarSuscripcion(ctx context.Context, params Reno
 		return OperacionSuscripcionResponse{}, fmt.Errorf("error iniciando transacción de renovación: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := db.SetAdminAuditContext(ctx, tx, params.Observaciones); err != nil {
+		return OperacionSuscripcionResponse{}, err
+	}
 
 	var venceActual *time.Time
 	var dbNow time.Time
@@ -431,6 +462,13 @@ func (r *PostgresRepository) RenovarSuscripcion(ctx context.Context, params Reno
 	montoCobrado := plan.Precio
 	if params.MontoCobrado != nil {
 		montoCobrado = *params.MontoCobrado
+	}
+	if formatDecimal(montoCobrado) != formatDecimal(plan.Precio) &&
+		(params.Observaciones == nil || strings.TrimSpace(*params.Observaciones) == "") {
+		return OperacionSuscripcionResponse{}, &ValidationError{
+			Message: "Registra el motivo del importe distinto al precio del plan",
+			Fields:  map[string]string{"observaciones": "Indica el motivo de la diferencia"},
+		}
 	}
 
 	const updateComplejoSQL = `
@@ -482,6 +520,9 @@ func (r *PostgresRepository) CambiarEstadoSuscripcion(ctx context.Context, param
 		return OperacionSuscripcionResponse{}, fmt.Errorf("error iniciando transacción de cambio de estado: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := db.SetAdminAuditContext(ctx, tx, &params.Observaciones); err != nil {
+		return OperacionSuscripcionResponse{}, err
+	}
 
 	var planActualID *uuid.UUID
 	var venceActual *time.Time
@@ -546,6 +587,10 @@ func (r *PostgresRepository) CambiarEstadoSuscripcion(ctx context.Context, param
 	} else {
 		histInicioAt = dbNow.Add(-time.Second)
 		histFinAt = dbNow
+	}
+
+	if params.NuevoEstado == EstadoVencida && (nuevoVenceAt == nil || nuevoVenceAt.After(dbNow)) {
+		nuevoVenceAt = &dbNow
 	}
 
 	// RN-02: Solo actualiza complejos; jamás altera ni cancela reservas confirmadas.

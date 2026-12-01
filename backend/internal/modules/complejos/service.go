@@ -192,7 +192,8 @@ func EvaluatePublishChecklist(c ComplejoPerfil, counts ChecklistCounts) Checklis
 			Mensaje: "Debe registrar los términos y condiciones de reserva",
 		})
 	}
-	if !IsValidAdelanto(c.TipoAdelanto, c.ValorAdelanto) {
+	requiereAdelanto := c.ModalidadPago != "SIN_ADELANTO" || c.ExigirAdelantoSi4Faltas
+	if requiereAdelanto && !IsValidAdelanto(c.TipoAdelanto, c.ValorAdelanto) {
 		faltantes = append(faltantes, RequisitoPublicacion{
 			Codigo:  ReqAdelantoInvalido,
 			Mensaje: "Debe configurar una regla de adelanto válida (porcentaje 1..100 o monto fijo > 0)",
@@ -216,7 +217,7 @@ func EvaluatePublishChecklist(c ComplejoPerfil, counts ChecklistCounts) Checklis
 			Mensaje: "Debe registrar al menos 1 tarifa activa por franja",
 		})
 	}
-	if counts.MetodosPagoActivos < 1 {
+	if requiereAdelanto && counts.MetodosPagoActivos < 1 {
 		faltantes = append(faltantes, RequisitoPublicacion{
 			Codigo:  ReqMetodoPagoActivoRequerido,
 			Mensaje: "Debe registrar al menos 1 método de pago activo",
@@ -389,6 +390,19 @@ func (s *Service) UpdateComplejo(ctx context.Context, complejoID uuid.UUID, req 
 			params.HoldDuracionMin = int16(*req.HoldDuracionMin)
 		}
 	}
+
+	if req.ModalidadPago != nil {
+		modalidad := strings.ToUpper(strings.TrimSpace(*req.ModalidadPago))
+		if modalidad != "SIN_ADELANTO" && modalidad != "CON_ADELANTO" {
+			fields["modalidad_pago"] = "Debe ser SIN_ADELANTO o CON_ADELANTO"
+		}
+		params.ModalidadPago = &modalidad
+	}
+	if req.MargenAnticipacionMin != nil && (*req.MargenAnticipacionMin < 0 || *req.MargenAnticipacionMin > math.MaxInt32) {
+		fields["margen_anticipacion_min"] = "Debe ser un entero no negativo de 32 bits"
+	}
+	params.MargenAnticipacionMin = req.MargenAnticipacionMin
+	params.ExigirAdelantoSi4Faltas = req.ExigirAdelantoSi4Faltas
 
 	if req.TipoAdelanto != nil {
 		tipo := strings.ToUpper(strings.TrimSpace(*req.TipoAdelanto))
@@ -1342,6 +1356,7 @@ func hasUpdateComplejoFields(req UpdateComplejoRequest) bool {
 		req.Referencias != nil ||
 		req.UnidadReservaMin != nil ||
 		req.HoldDuracionMin != nil ||
+		req.ModalidadPago != nil || req.MargenAnticipacionMin != nil || req.ExigirAdelantoSi4Faltas != nil ||
 		req.TipoAdelanto != nil ||
 		req.ValorAdelanto != nil ||
 		req.HorasMinCancelacion != nil ||

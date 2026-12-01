@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/db"
+
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 )
 
 const pgUniqueViolationCode = "23505"
@@ -21,13 +24,14 @@ type Repository interface {
 	FindByID(ctx context.Context, id uuid.UUID) (User, error)
 	UpdateLastLogin(ctx context.Context, id uuid.UUID) (time.Time, error)
 	UpdateProfile(ctx context.Context, id uuid.UUID, nombreCompleto string, telefono *string) (User, error)
-	UpdatePasswordHash(ctx context.Context, id uuid.UUID, passwordHash string) error
+	UpdatePasswordHash(ctx context.Context, id uuid.UUID, passwordHash string, expectedVersion int) error
 	FindPrimaryComplejoIDByOwner(ctx context.Context, duenoID uuid.UUID) (*uuid.UUID, error)
 }
 
 // PostgresRepository implementa Repository sobre PostgreSQL con pgx/v5.
 type PostgresRepository struct {
-	pool *pgxpool.Pool
+	accessCache *redis.Client
+	pool        *pgxpool.Pool
 }
 
 // NewRepository crea el repositorio PostgreSQL para autenticación.
@@ -41,7 +45,7 @@ func (r *PostgresRepository) CreateJugador(ctx context.Context, email, passwordH
 		INSERT INTO usuarios (rol, email, password_hash, nombre_completo, telefono)
 		VALUES ('JUGADOR', $1, $2, $3, $4)
 		RETURNING id, rol, email, password_hash, nombre_completo, telefono, activo,
-		          email_verificado_at, ultimo_login_at, created_at, updated_at
+		          email_verificado_at, ultimo_login_at, created_at, updated_at, session_version
 	`
 
 	var u User
@@ -57,6 +61,7 @@ func (r *PostgresRepository) CreateJugador(ctx context.Context, email, passwordH
 		&u.UltimoLoginAt,
 		&u.CreatedAt,
 		&u.UpdatedAt,
+		&u.SessionVersion,
 	)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -73,7 +78,7 @@ func (r *PostgresRepository) CreateJugador(ctx context.Context, email, passwordH
 func (r *PostgresRepository) FindByEmail(ctx context.Context, normalizedEmail string) (User, error) {
 	const query = `
 		SELECT id, rol, email, password_hash, nombre_completo, telefono, activo,
-		       email_verificado_at, ultimo_login_at, created_at, updated_at
+		       email_verificado_at, ultimo_login_at, created_at, updated_at, session_version
 		FROM usuarios
 		WHERE LOWER(email) = $1
 	`
@@ -91,6 +96,7 @@ func (r *PostgresRepository) FindByEmail(ctx context.Context, normalizedEmail st
 		&u.UltimoLoginAt,
 		&u.CreatedAt,
 		&u.UpdatedAt,
+		&u.SessionVersion,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -106,7 +112,7 @@ func (r *PostgresRepository) FindByEmail(ctx context.Context, normalizedEmail st
 func (r *PostgresRepository) FindByID(ctx context.Context, id uuid.UUID) (User, error) {
 	const query = `
 		SELECT id, rol, email, password_hash, nombre_completo, telefono, activo,
-		       email_verificado_at, ultimo_login_at, created_at, updated_at
+		       email_verificado_at, ultimo_login_at, created_at, updated_at, session_version
 		FROM usuarios
 		WHERE id = $1
 	`
@@ -124,6 +130,7 @@ func (r *PostgresRepository) FindByID(ctx context.Context, id uuid.UUID) (User, 
 		&u.UltimoLoginAt,
 		&u.CreatedAt,
 		&u.UpdatedAt,
+		&u.SessionVersion,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -153,17 +160,25 @@ func (r *PostgresRepository) UpdateLastLogin(ctx context.Context, id uuid.UUID) 
 
 // UpdateProfile actualiza nombre_completo y telefono del usuario autenticado.
 func (r *PostgresRepository) UpdateProfile(ctx context.Context, id uuid.UUID, nombreCompleto string, telefono *string) (User, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return User{}, err
+	}
+	defer tx.Rollback(ctx)
+	if err := db.SetAdminAuditContext(ctx, tx, nil); err != nil {
+		return User{}, err
+	}
 	const query = `
 		UPDATE usuarios
 		SET nombre_completo = $2,
 		    telefono = $3
 		WHERE id = $1
 		RETURNING id, rol, email, password_hash, nombre_completo, telefono, activo,
-		          email_verificado_at, ultimo_login_at, created_at, updated_at
+		          email_verificado_at, ultimo_login_at, created_at, updated_at, session_version
 	`
 
 	var u User
-	err := r.pool.QueryRow(ctx, query, id, nombreCompleto, telefono).Scan(
+	err = tx.QueryRow(ctx, query, id, nombreCompleto, telefono).Scan(
 		&u.ID,
 		&u.Rol,
 		&u.Email,
@@ -175,6 +190,7 @@ func (r *PostgresRepository) UpdateProfile(ctx context.Context, id uuid.UUID, no
 		&u.UltimoLoginAt,
 		&u.CreatedAt,
 		&u.UpdatedAt,
+		&u.SessionVersion,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -182,26 +198,38 @@ func (r *PostgresRepository) UpdateProfile(ctx context.Context, id uuid.UUID, no
 		}
 		return User{}, fmt.Errorf("error actualizando perfil de usuario: %w", err)
 	}
-	return u, nil
+	return u, tx.Commit(ctx)
 }
 
 // UpdatePasswordHash actualiza el hash Argon2id de la contraseña del usuario autenticado.
-func (r *PostgresRepository) UpdatePasswordHash(ctx context.Context, id uuid.UUID, passwordHash string) error {
+func (r *PostgresRepository) UpdatePasswordHash(ctx context.Context, id uuid.UUID, passwordHash string, expectedVersion int) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := db.SetAdminAuditContext(ctx, tx, nil); err != nil {
+		return err
+	}
 	const query = `
 		UPDATE usuarios
-		SET password_hash = $2
-		WHERE id = $1
+		SET password_hash = $2, session_version = session_version + 1
+		WHERE id = $1 AND session_version = $3 AND activo
 		RETURNING id
 	`
 
 	var updatedID uuid.UUID
-	if err := r.pool.QueryRow(ctx, query, id, passwordHash).Scan(&updatedID); err != nil {
+	if err = tx.QueryRow(ctx, query, id, passwordHash, expectedVersion).Scan(&updatedID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUserNotFound
 		}
 		return fmt.Errorf("error actualizando contraseña de usuario: %w", err)
 	}
-	return nil
+	if err := r.InvalidateAccessState(ctx, id); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
 }
 
 // FindPrimaryComplejoIDByOwner obtiene el primer complejo asociado a un DUENO, o nil si aún no tiene uno.
@@ -224,4 +252,13 @@ func (r *PostgresRepository) FindPrimaryComplejoIDByOwner(ctx context.Context, d
 	}
 
 	return &complejoID, nil
+}
+
+func (r *PostgresRepository) FindComplejoByRecepcionista(ctx context.Context, id uuid.UUID) (*uuid.UUID, error) {
+	var complejoID uuid.UUID
+	err := r.pool.QueryRow(ctx, `SELECT complejo_id FROM recepcionistas_complejo WHERE usuario_id = $1 AND activo`, id).Scan(&complejoID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrAccountInactive
+	}
+	return &complejoID, err
 }

@@ -245,6 +245,15 @@ func (s *Service) Cotizar(ctx context.Context, rawSlug string, req CotizarReques
 		cuponPtr = &cuponRec
 	}
 
+	if actor, ok := apphttp.AuthUserFromContext(ctx); ok && actor.Rol == apphttp.RoleJugador && complejo.ExigirAdelantoSi4Faltas {
+		forced, err := s.repo.PlayerRequiresDeposit(ctx, actor.UserID, complejo.ID)
+		if err != nil {
+			return CotizacionResponse{}, err
+		}
+		if forced {
+			complejo.ModalidadPago = "CON_ADELANTO"
+		}
+	}
 	pricing, err := CalculatePricing(complejo, cancha.ID, horario, tarifas, inicio, fin, cuponPtr, now)
 	if err != nil {
 		return CotizacionResponse{}, err
@@ -270,6 +279,7 @@ func (s *Service) Cotizar(ctx context.Context, rawSlug string, req CotizarReques
 		PrecioBase:          pricing.PrecioBase,
 		MontoDescuento:      pricing.MontoDescuento,
 		MontoTotal:          pricing.MontoTotal,
+		ModalidadPago:       pricing.ModalidadPago,
 		TipoAdelanto:        complejo.TipoAdelanto,
 		ValorAdelanto:       fromCents(toCents(complejo.ValorAdelanto)),
 		MontoAdelanto:       pricing.MontoAdelanto,
@@ -538,7 +548,9 @@ func (s *Service) OpenComprobanteEvidencia(ctx context.Context, actor apphttp.Au
 
 	isOwnerJugador := actor.Rol == apphttp.RoleJugador && rec.JugadorID != nil && *rec.JugadorID == actor.UserID
 	isOwnerDueno := actor.Rol == apphttp.RoleDueno && rec.DuenoID == actor.UserID
-	if !isOwnerJugador && !isOwnerDueno {
+	tenant, _ := apphttp.TenantIDFromContext(ctx)
+	isRecepcionista := actor.Rol == apphttp.RoleRecepcionista && tenant == rec.ComplejoID && rec.ReservaEstado == EstadoPorValidar
+	if !isOwnerJugador && !isOwnerDueno && !isRecepcionista {
 		return EvidenciaStream{}, ErrEvidenciaForbidden
 	}
 

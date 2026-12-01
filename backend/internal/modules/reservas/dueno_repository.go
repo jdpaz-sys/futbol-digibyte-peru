@@ -25,10 +25,15 @@ func (r *PostgresRepository) ListDuenoReservas(ctx context.Context, complejoID u
 		origenParam = &o
 	}
 
-	const countSQL = `
+	estados := "r.estado IN ('PENDIENTE_PAGO', 'POR_VALIDAR', 'CONFIRMADA') AND (r.estado <> 'PENDIENTE_PAGO' OR r.hold_expira_at > NOW())"
+	if params.Historial {
+		estados = "r.estado IN ('COMPLETADA', 'CANCELADA', 'NO_SHOW', 'EXPIRADA', 'RECHAZADA')"
+	}
+	countSQL := `
 		SELECT COUNT(*), NOW()
 		FROM reservas r
 		WHERE r.complejo_id = $1
+		  AND ` + estados + `
 		  AND ($2::timestamptz IS NULL OR lower(r.rango_horario) >= $2::timestamptz)
 		  AND ($3::timestamptz IS NULL OR lower(r.rango_horario) < $3::timestamptz)
 		  AND ($4::uuid IS NULL OR r.cancha_id = $4)
@@ -51,7 +56,7 @@ func (r *PostgresRepository) ListDuenoReservas(ctx context.Context, complejoID u
 		return []DuenoReservaItem{}, 0, nil
 	}
 
-	const listSQL = `
+	listSQL := `
 		SELECT
 			r.id,
 			r.complejo_id,
@@ -87,12 +92,13 @@ func (r *PostgresRepository) ListDuenoReservas(ctx context.Context, complejoID u
 			r.reprogramaciones_count,
 			r.created_at,
 			r.updated_at,
+			COALESCE(f.faltas_count, 0), COALESCE(f.faltas_count >= 4, false),
 			ucp.id,
 			ucp.metodo_pago_id,
 			ucp.metodo_pago_tipo,
 			ucp.es_automatico,
 			ucp.estado_revision,
-			ucp.monto_declarado,
+			ucp.monto_declarado, ucp.monto_conciliado,
 			ucp.codigo_operacion,
 			ucp.tiene_evidencia,
 			ucp.validado_at,
@@ -101,6 +107,7 @@ func (r *PostgresRepository) ListDuenoReservas(ctx context.Context, complejoID u
 		FROM reservas r
 		INNER JOIN canchas ca ON ca.id = r.cancha_id
 		LEFT JOIN usuarios u ON u.id = r.jugador_id
+		LEFT JOIN jugador_faltas_complejo f ON r.estado = 'POR_VALIDAR' AND f.jugador_id = r.jugador_id AND f.complejo_id = r.complejo_id
 		LEFT JOIN LATERAL (
 			SELECT
 				cp.id,
@@ -108,7 +115,7 @@ func (r *PostgresRepository) ListDuenoReservas(ctx context.Context, complejoID u
 				mp.tipo AS metodo_pago_tipo,
 				cp.es_automatico,
 				cp.estado_revision,
-				cp.monto_declarado::float8 AS monto_declarado,
+				cp.monto_declarado::float8 AS monto_declarado, cp.monto_conciliado::float8 AS monto_conciliado,
 				cp.codigo_operacion,
 				(cp.evidencia_storage_key IS NOT NULL AND btrim(cp.evidencia_storage_key) <> '') AS tiene_evidencia,
 				cp.validado_at,
@@ -123,6 +130,7 @@ func (r *PostgresRepository) ListDuenoReservas(ctx context.Context, complejoID u
 			LIMIT 1
 		) ucp ON r.estado = 'POR_VALIDAR'
 		WHERE r.complejo_id = $1
+		  AND ` + estados + `
 		  AND ($2::timestamptz IS NULL OR lower(r.rango_horario) >= $2::timestamptz)
 		  AND ($3::timestamptz IS NULL OR lower(r.rango_horario) < $3::timestamptz)
 		  AND ($4::uuid IS NULL OR r.cancha_id = $4)
@@ -160,17 +168,18 @@ func (r *PostgresRepository) ListDuenoReservas(ctx context.Context, complejoID u
 			createdAt           time.Time
 			updatedAt           time.Time
 
-			ucpID             *uuid.UUID
-			ucpMetodoID       *uuid.UUID
-			ucpMetodoTipo     *string
-			ucpEsAuto         *bool
-			ucpEstadoRev      *string
-			ucpMonto          *float64
-			ucpCodigoOp       *string
-			ucpTieneEvidencia *bool
-			ucpValidadoAt     *time.Time
-			ucpMotivoRechazo  *string
-			ucpCreatedAt      *time.Time
+			ucpID              *uuid.UUID
+			ucpMetodoID        *uuid.UUID
+			ucpMetodoTipo      *string
+			ucpEsAuto          *bool
+			ucpEstadoRev       *string
+			ucpMonto           *float64
+			ucpMontoConciliado *float64
+			ucpCodigoOp        *string
+			ucpTieneEvidencia  *bool
+			ucpValidadoAt      *time.Time
+			ucpMotivoRechazo   *string
+			ucpCreatedAt       *time.Time
 		)
 
 		if err := rows.Scan(
@@ -208,12 +217,15 @@ func (r *PostgresRepository) ListDuenoReservas(ctx context.Context, complejoID u
 			&item.ReprogramacionesCount,
 			&createdAt,
 			&updatedAt,
+			&item.FaltasComplejo,
+			&item.AlertaFaltas,
 			&ucpID,
 			&ucpMetodoID,
 			&ucpMetodoTipo,
 			&ucpEsAuto,
 			&ucpEstadoRev,
 			&ucpMonto,
+			&ucpMontoConciliado,
 			&ucpCodigoOp,
 			&ucpTieneEvidencia,
 			&ucpValidadoAt,
@@ -254,6 +266,7 @@ func (r *PostgresRepository) ListDuenoReservas(ctx context.Context, complejoID u
 				EsAutomatico:    *ucpEsAuto,
 				EstadoRevision:  *ucpEstadoRev,
 				MontoDeclarado:  *ucpMonto,
+				MontoConciliado: ucpMontoConciliado,
 				CodigoOperacion: ucpCodigoOp,
 				ValidadoAt:      toLimaPtr(ucpValidadoAt),
 				MotivoRechazo:   ucpMotivoRechazo,
@@ -297,6 +310,7 @@ func (r *PostgresRepository) AprobarComprobanteTx(ctx context.Context, complejoI
 	const approveCompSQL = `
 		UPDATE comprobantes_pago
 		SET estado_revision = 'APROBADO',
+		    monto_conciliado = monto_declarado,
 		    validado_por = $3,
 		    validado_at = $4::timestamptz
 		WHERE id = (
@@ -309,14 +323,21 @@ func (r *PostgresRepository) AprobarComprobanteTx(ctx context.Context, complejoI
 			LIMIT 1
 			FOR UPDATE
 		)
+		AND NOT es_automatico AND monto_declarado = $5::numeric
 		RETURNING id`
 
-	var approvedCompID uuid.UUID
-	if err := tx.QueryRow(ctx, approveCompSQL, reservaID, complejoID, duenoUserID, locked.DBNow).Scan(&approvedCompID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return DuenoReservaDetail{}, ErrComprobanteNotFound
+	auditAction, auditReason := "SOLICITUD_APROBADA", "Solicitud sin adelanto aprobada y código QR emitido"
+	if toCents(locked.MontoAdelanto) > 0 {
+		var approvedCompID uuid.UUID
+		if err := tx.QueryRow(ctx, approveCompSQL, reservaID, complejoID, duenoUserID, locked.DBNow,
+			formatDecimal(locked.MontoAdelanto)).Scan(&approvedCompID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return DuenoReservaDetail{}, ErrMontoNoConciliado
+			}
+			return DuenoReservaDetail{}, fmt.Errorf("error aprobando comprobante de pago: %w", err)
 		}
-		return DuenoReservaDetail{}, fmt.Errorf("error aprobando comprobante de pago: %w", err)
+		auditAction = AccionComprobanteAprobado
+		auditReason = fmt.Sprintf("Comprobante %s aprobado y código QR emitido", approvedCompID)
 	}
 
 	const confirmReservaSQL = `
@@ -338,7 +359,7 @@ func (r *PostgresRepository) AprobarComprobanteTx(ctx context.Context, complejoI
 	if err := insertAuditoriaTx(ctx, tx, auditInsertParams{
 		ReservaID:        reservaID,
 		ComplejoID:       complejoID,
-		Accion:           AccionComprobanteAprobado,
+		Accion:           auditAction,
 		EstadoAnterior:   strPtr(EstadoPorValidar),
 		EstadoNuevo:      EstadoConfirmada,
 		CanchaAnteriorID: &locked.CanchaID,
@@ -348,7 +369,7 @@ func (r *PostgresRepository) AprobarComprobanteTx(ctx context.Context, complejoI
 		RangoNuevoIni:    &locked.Inicio,
 		RangoNuevoFin:    &locked.Fin,
 		ActorID:          &duenoUserID,
-		Motivo:           fmt.Sprintf("Comprobante %s aprobado por el dueño y código QR emitido", approvedCompID.String()),
+		Motivo:           auditReason,
 	}); err != nil {
 		return DuenoReservaDetail{}, err
 	}
@@ -357,7 +378,7 @@ func (r *PostgresRepository) AprobarComprobanteTx(ctx context.Context, complejoI
 		iniLima := locked.Inicio.In(limaLocation)
 		finLima := locked.Fin.In(limaLocation)
 		msg := fmt.Sprintf(
-			"Tu comprobante fue aprobado por %s. Tu reserva en %s el %s de %s a %s está confirmada y tu código QR ya está disponible.",
+			"%s confirmó tu reserva en %s el %s de %s a %s. Tu código QR ya está disponible.",
 			locked.ComplejoNombre,
 			locked.CanchaNombre,
 			iniLima.Format("2006-01-02"),
@@ -418,12 +439,16 @@ func (r *PostgresRepository) RechazarComprobanteTx(ctx context.Context, complejo
 		)
 		RETURNING id`
 
-	var rejectedCompID uuid.UUID
-	if err := tx.QueryRow(ctx, rejectCompSQL, reservaID, complejoID, motivo, duenoUserID, locked.DBNow).Scan(&rejectedCompID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return DuenoReservaDetail{}, ErrComprobanteNotFound
+	auditAction := "SOLICITUD_RECHAZADA"
+	if toCents(locked.MontoAdelanto) > 0 {
+		auditAction = AccionComprobanteRechazado
+		var rejectedCompID uuid.UUID
+		if err := tx.QueryRow(ctx, rejectCompSQL, reservaID, complejoID, motivo, duenoUserID, locked.DBNow).Scan(&rejectedCompID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return DuenoReservaDetail{}, ErrComprobanteNotFound
+			}
+			return DuenoReservaDetail{}, fmt.Errorf("error rechazando comprobante de pago: %w", err)
 		}
-		return DuenoReservaDetail{}, fmt.Errorf("error rechazando comprobante de pago: %w", err)
 	}
 
 	const rejectReservaSQL = `
@@ -450,7 +475,7 @@ func (r *PostgresRepository) RechazarComprobanteTx(ctx context.Context, complejo
 	if err := insertAuditoriaTx(ctx, tx, auditInsertParams{
 		ReservaID:        reservaID,
 		ComplejoID:       complejoID,
-		Accion:           AccionComprobanteRechazado,
+		Accion:           auditAction,
 		EstadoAnterior:   strPtr(EstadoPorValidar),
 		EstadoNuevo:      EstadoRechazada,
 		CanchaAnteriorID: &locked.CanchaID,
@@ -469,7 +494,7 @@ func (r *PostgresRepository) RechazarComprobanteTx(ctx context.Context, complejo
 		iniLima := locked.Inicio.In(limaLocation)
 		finLima := locked.Fin.In(limaLocation)
 		msg := fmt.Sprintf(
-			"Tu comprobante para %s (%s de %s a %s) en %s fue rechazado. Motivo: %s",
+			"Tu solicitud para %s (%s de %s a %s) en %s fue rechazada. Motivo: %s",
 			locked.CanchaNombre,
 			iniLima.Format("2006-01-02"),
 			iniLima.Format("15:04"),
@@ -477,7 +502,7 @@ func (r *PostgresRepository) RechazarComprobanteTx(ctx context.Context, complejo
 			locked.ComplejoNombre,
 			motivo,
 		)
-		if err := insertNotificacionTx(ctx, tx, *locked.JugadorID, &complejoID, &reservaID, NotifComprobanteRechazado, "Comprobante rechazado", msg); err != nil {
+		if err := insertNotificacionTx(ctx, tx, *locked.JugadorID, &complejoID, &reservaID, NotifComprobanteRechazado, "Reserva rechazada", msg); err != nil {
 			return DuenoReservaDetail{}, err
 		}
 	}
@@ -779,6 +804,10 @@ func (r *PostgresRepository) CheckinReservaTx(ctx context.Context, complejoID, r
 		return DuenoReservaDetail{}, ErrInvalidReservaState
 	}
 
+	if locked.DBNow.Before(locked.Inicio.Add(-30 * time.Minute)) {
+		return DuenoReservaDetail{}, ErrCheckinTemprano
+	}
+
 	var metodoParam *string
 	var saldoPagadoAt *time.Time
 	auditMotivo := "Check-in registrado sin saldo pendiente"
@@ -869,15 +898,21 @@ func (r *PostgresRepository) MarkNoShowTx(ctx context.Context, complejoID, reser
 		return DuenoReservaDetail{}, ErrInvalidReservaState
 	}
 
+	if locked.DBNow.Before(locked.Fin) || locked.DBNow.After(locked.Fin.Add(48*time.Hour)) {
+		return DuenoReservaDetail{}, ErrNoShowFueraVentana
+	}
+	contabilizar := locked.JugadorID != nil && !locked.FaltaContabilizada &&
+		toCents(locked.MontoAdelanto) < toCents(locked.MontoTotal)
 	const updateSQL = `
 		UPDATE reservas
 		SET estado = 'NO_SHOW',
-		    reembolso_pendiente = false
+		    reembolso_pendiente = false,
+		    falta_contabilizada = falta_contabilizada OR $3
 		WHERE id = $1
 		  AND complejo_id = $2
 		  AND estado = 'CONFIRMADA'`
 
-	tag, err := tx.Exec(ctx, updateSQL, reservaID, complejoID)
+	tag, err := tx.Exec(ctx, updateSQL, reservaID, complejoID, contabilizar)
 	if err != nil {
 		return DuenoReservaDetail{}, fmt.Errorf("error marcando reserva como no-show: %w", err)
 	}
@@ -885,9 +920,32 @@ func (r *PostgresRepository) MarkNoShowTx(ctx context.Context, complejoID, reser
 		return DuenoReservaDetail{}, ErrInvalidReservaState
 	}
 
+	if contabilizar {
+		const countSQL = `
+			INSERT INTO jugador_faltas_complejo (jugador_id, complejo_id, faltas_count, ultima_falta_at)
+			VALUES ($1, $2, 1, $3)
+			ON CONFLICT (jugador_id, complejo_id) DO UPDATE SET
+				faltas_count = jugador_faltas_complejo.faltas_count + 1,
+				ultima_falta_at = EXCLUDED.ultima_falta_at,
+				alerta_umbral_enviada_at = CASE
+					WHEN jugador_faltas_complejo.faltas_count = 3 THEN EXCLUDED.ultima_falta_at
+					ELSE jugador_faltas_complejo.alerta_umbral_enviada_at END
+			RETURNING faltas_count`
+		var count int
+		if err := tx.QueryRow(ctx, countSQL, *locked.JugadorID, complejoID, locked.DBNow).Scan(&count); err != nil {
+			return DuenoReservaDetail{}, err
+		}
+		if count == 4 {
+			if err := insertNotificacionTx(ctx, tx, *locked.JugadorID, &complejoID, &reservaID,
+				"FALTAS_UMBRAL", "Recordatorio sobre tus reservas", "Has registrado cuatro inasistencias en este complejo. Si cambian tus planes, avísanos desde tu reserva para liberar la cancha."); err != nil {
+				return DuenoReservaDetail{}, err
+			}
+		}
+	}
+
 	auditMotivo := motivo
 	if auditMotivo == "" {
-		auditMotivo = "Inasistencia registrada por el complejo (adelanto retenido según política)"
+		auditMotivo = "Inasistencia registrada por el complejo"
 	}
 
 	if err := insertAuditoriaTx(ctx, tx, auditInsertParams{
@@ -912,7 +970,7 @@ func (r *PostgresRepository) MarkNoShowTx(ctx context.Context, complejoID, reser
 		iniLima := locked.Inicio.In(limaLocation)
 		finLima := locked.Fin.In(limaLocation)
 		msg := fmt.Sprintf(
-			"Tu reserva en %s (%s) el %s de %s a %s fue marcada como inasistencia (No-Show). El adelanto queda retenido según las condiciones del complejo.",
+			"Tu reserva en %s (%s) el %s de %s a %s fue marcada como inasistencia.",
 			locked.ComplejoNombre,
 			locked.CanchaNombre,
 			iniLima.Format("2006-01-02"),
@@ -938,6 +996,14 @@ func (r *PostgresRepository) MarkNoShowTx(ctx context.Context, complejoID, reser
 
 // CancelReservaJugadorTx cancela una reserva del jugador validando ventana RN-13 y marcando reembolso_pendiente (RN-14).
 func (r *PostgresRepository) CancelReservaJugadorTx(ctx context.Context, jugadorID, reservaID uuid.UUID, motivo string) (JugadorReservaDetail, error) {
+	return r.cancelReservaJugadorTx(ctx, jugadorID, reservaID, motivo, false)
+}
+
+func (r *PostgresRepository) AvisarNoAsistenciaTx(ctx context.Context, jugadorID, reservaID uuid.UUID, motivo string) (JugadorReservaDetail, error) {
+	return r.cancelReservaJugadorTx(ctx, jugadorID, reservaID, motivo, true)
+}
+
+func (r *PostgresRepository) cancelReservaJugadorTx(ctx context.Context, jugadorID, reservaID uuid.UUID, motivo string, aviso bool) (JugadorReservaDetail, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return JugadorReservaDetail{}, fmt.Errorf("error iniciando transacción de cancelación: %w", err)
@@ -954,17 +1020,23 @@ func (r *PostgresRepository) CancelReservaJugadorTx(ctx context.Context, jugador
 		return JugadorReservaDetail{}, ErrReservaForbidden
 	}
 
+	if !locked.DBNow.Before(locked.Inicio) {
+		return JugadorReservaDetail{}, ErrSlotEnPasado
+	}
+	if locked.Estado != EstadoPendientePago && locked.Estado != EstadoPorValidar && locked.Estado != EstadoConfirmada {
+		return JugadorReservaDetail{}, ErrInvalidReservaState
+	}
+	windowErr := ValidateCancellationWindow(locked.Inicio, locked.HorasMinCancelacion, locked.DBNow)
+	if !aviso && locked.Estado != EstadoPendientePago && windowErr != nil {
+		return JugadorReservaDetail{}, windowErr
+	}
 	var reembolsoPendiente bool
-	switch locked.Estado {
-	case EstadoPendientePago:
-		reembolsoPendiente = false
-	case EstadoPorValidar, EstadoConfirmada:
-		if err := ValidateCancellationWindow(locked.Inicio, locked.HorasMinCancelacion, locked.DBNow); err != nil {
+	if windowErr == nil && toCents(locked.MontoAdelanto) > 0 {
+		err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM comprobantes_pago
+			WHERE reserva_id = $1 AND estado_revision = 'APROBADO' AND monto_conciliado > 0)`, reservaID).Scan(&reembolsoPendiente)
+		if err != nil {
 			return JugadorReservaDetail{}, err
 		}
-		reembolsoPendiente = true
-	default:
-		return JugadorReservaDetail{}, ErrInvalidReservaState
 	}
 
 	var motivoParam *string
@@ -996,15 +1068,22 @@ func (r *PostgresRepository) CancelReservaJugadorTx(ctx context.Context, jugador
 		}
 	}
 
+	auditAction := AccionReservaCanceladaJugador
+	if aviso {
+		auditAction = "AVISO_NO_ASISTENCIA"
+	}
 	auditMotivo := motivo
 	if auditMotivo == "" {
 		auditMotivo = "Reserva cancelada por el jugador dentro de la política del complejo"
+		if aviso {
+			auditMotivo = "El jugador avisó antes del inicio que no podrá asistir"
+		}
 	}
 
 	if err := insertAuditoriaTx(ctx, tx, auditInsertParams{
 		ReservaID:        reservaID,
 		ComplejoID:       locked.ComplejoID,
-		Accion:           AccionReservaCanceladaJugador,
+		Accion:           auditAction,
 		EstadoAnterior:   strPtr(locked.Estado),
 		EstadoNuevo:      EstadoCancelada,
 		CanchaAnteriorID: &locked.CanchaID,
@@ -1043,6 +1122,7 @@ func (r *PostgresRepository) CancelReservaJugadorTx(ctx context.Context, jugador
 		return JugadorReservaDetail{}, err
 	}
 	detail.CodigoQR = nil
+	detail.DuenoNotificacionID = locked.DuenoID
 
 	if err := tx.Commit(ctx); err != nil {
 		return JugadorReservaDetail{}, fmt.Errorf("error confirmando cancelación del jugador: %w", err)
@@ -1319,6 +1399,10 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 		return 0, ErrInvalidReservaState
 	}
 
+	if locked.ReprogramacionesCount >= 2 {
+		return 0, ErrLimiteReprogramaciones
+	}
+
 	if !in.IsDueno {
 		if err := ValidateCancellationWindow(locked.Inicio, locked.HorasMinCancelacion, locked.DBNow); err != nil {
 			return 0, err
@@ -1532,24 +1616,26 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 // ---------- Helpers internos transaccionales (Fase 3B) ----------
 
 type lockedReservaRow struct {
-	ID                  uuid.UUID
-	ComplejoID          uuid.UUID
-	ComplejoNombre      string
-	DuenoID             uuid.UUID
-	HorasMinCancelacion int16
-	CanchaID            uuid.UUID
-	CanchaNombre        string
-	JugadorID           *uuid.UUID
-	Origen              string
-	Estado              string
-	CuponID             *uuid.UUID
-	Inicio              time.Time
-	Fin                 time.Time
-	MontoTotal          float64
-	MontoAdelanto       float64
-	SaldoPendiente      float64
-	ReembolsoPendiente  bool
-	DBNow               time.Time
+	ID                    uuid.UUID
+	ComplejoID            uuid.UUID
+	ComplejoNombre        string
+	DuenoID               uuid.UUID
+	HorasMinCancelacion   int16
+	CanchaID              uuid.UUID
+	CanchaNombre          string
+	JugadorID             *uuid.UUID
+	Origen                string
+	Estado                string
+	CuponID               *uuid.UUID
+	Inicio                time.Time
+	Fin                   time.Time
+	MontoTotal            float64
+	MontoAdelanto         float64
+	SaldoPendiente        float64
+	ReembolsoPendiente    bool
+	FaltaContabilizada    bool
+	ReprogramacionesCount int16
+	DBNow                 time.Time
 }
 
 func lockDuenoReservaTx(ctx context.Context, tx pgx.Tx, complejoID, reservaID uuid.UUID) (lockedReservaRow, error) {
@@ -1571,8 +1657,8 @@ func lockDuenoReservaTx(ctx context.Context, tx pgx.Tx, complejoID, reservaID uu
 			r.monto_total::float8,
 			r.monto_adelanto::float8,
 			r.saldo_pendiente::float8,
-			r.reembolso_pendiente,
-			NOW()
+			r.reembolso_pendiente, r.falta_contabilizada, r.reprogramaciones_count,
+			clock_timestamp()
 		FROM reservas r
 		INNER JOIN complejos c ON c.id = r.complejo_id
 		INNER JOIN canchas ca ON ca.id = r.cancha_id
@@ -1602,8 +1688,8 @@ func lockReservaByIDTx(ctx context.Context, tx pgx.Tx, reservaID uuid.UUID) (loc
 			r.monto_total::float8,
 			r.monto_adelanto::float8,
 			r.saldo_pendiente::float8,
-			r.reembolso_pendiente,
-			NOW()
+			r.reembolso_pendiente, r.falta_contabilizada, r.reprogramaciones_count,
+			clock_timestamp()
 		FROM reservas r
 		INNER JOIN complejos c ON c.id = r.complejo_id
 		INNER JOIN canchas ca ON ca.id = r.cancha_id
@@ -1634,6 +1720,8 @@ func scanLockedReserva(ctx context.Context, row pgx.Row) (lockedReservaRow, erro
 		&out.MontoAdelanto,
 		&out.SaldoPendiente,
 		&out.ReembolsoPendiente,
+		&out.FaltaContabilizada,
+		&out.ReprogramacionesCount,
 		&out.DBNow,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1967,7 +2055,7 @@ func getCuponByID(ctx context.Context, q dbQuerier, complejoID, cuponID uuid.UUI
 			valor_descuento::float8, valido_desde, valido_hasta,
 			max_usos, usos_actuales, acumulable_hora_muerta, activo
 		FROM cupones
-		WHERE id = $1 AND complejo_id = $2`
+		WHERE id = $1 AND complejo_id = $2 FOR SHARE`
 
 	var c CuponRecord
 	if err := q.QueryRow(ctx, query, cuponID, complejoID).Scan(

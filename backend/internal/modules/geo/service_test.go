@@ -27,7 +27,7 @@ import (
 	"github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/modules/geo"
 )
 
-// miniValkeyServer simula un servidor Valkey/Redis RESP2 en memoria local (127.0.0.1:0)
+// miniValkeyServer simula un servidor Valkey/Redis RESP2 en memoria
 // para probar ValkeyCache real (GET/SET/PX) sin depender de red externa ni contenedores en go test.
 type miniValkeyEntry struct {
 	val   string
@@ -35,7 +35,6 @@ type miniValkeyEntry struct {
 }
 
 type miniValkeyServer struct {
-	ln      net.Listener
 	mu      sync.RWMutex
 	entries map[string]miniValkeyEntry
 	sets    atomic.Int64
@@ -45,20 +44,15 @@ type miniValkeyServer struct {
 func startMiniValkeyServer(t *testing.T) (*miniValkeyServer, *redis.Client) {
 	t.Helper()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("error iniciando miniValkeyServer: %v", err)
-	}
-
-	srv := &miniValkeyServer{
-		ln:      ln,
-		entries: make(map[string]miniValkeyEntry),
-	}
-
-	go srv.acceptLoop()
+	srv := &miniValkeyServer{entries: make(map[string]miniValkeyEntry)}
 
 	client := redis.NewClient(&redis.Options{
-		Addr:            ln.Addr().String(),
+		Addr: "valkey.test",
+		Dialer: func(context.Context, string, string) (net.Conn, error) {
+			clientConn, serverConn := net.Pipe()
+			go srv.handleConn(serverConn)
+			return clientConn, nil
+		},
 		Protocol:        2,
 		DisableIdentity: true,
 		MaintNotificationsConfig: &maintnotifications.Config{
@@ -68,20 +62,9 @@ func startMiniValkeyServer(t *testing.T) (*miniValkeyServer, *redis.Client) {
 
 	t.Cleanup(func() {
 		_ = client.Close()
-		_ = ln.Close()
 	})
 
 	return srv, client
-}
-
-func (s *miniValkeyServer) acceptLoop() {
-	for {
-		conn, err := s.ln.Accept()
-		if err != nil {
-			return
-		}
-		go s.handleConn(conn)
-	}
 }
 
 func (s *miniValkeyServer) handleConn(conn net.Conn) {
@@ -283,11 +266,22 @@ func (l *fixedRateLimiter) Allow(_ context.Context, key string, limit int, windo
 	return cur <= limit, rem, window, nil
 }
 
+type handlerTransport http.HandlerFunc
+
+func (h handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	h(w, r)
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	return w.Result(), nil
+}
+
 func TestReverseGeocode_ValkeyCacheMissAndHit_Rounding5Decimals(t *testing.T) {
 	var externalHits atomic.Int32
 	var capturedUA, capturedLat, capturedLon string
 
-	geocoderSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	geocoderTransport := handlerTransport(func(w http.ResponseWriter, r *http.Request) {
 		externalHits.Add(1)
 		capturedUA = r.Header.Get("User-Agent")
 		capturedLat = r.URL.Query().Get("lat")
@@ -303,15 +297,15 @@ func TestReverseGeocode_ValkeyCacheMissAndHit_Rounding5Decimals(t *testing.T) {
 				"state":  "Departamento de Lima",
 			},
 		})
-	}))
-	defer geocoderSrv.Close()
+	})
 
 	valkeySrv, redisClient := startMiniValkeyServer(t)
 	cache := geo.NewValkeyCache(redisClient)
 	store := newFakeGeoStore()
 
 	svc := geo.NewService(store, cache, geo.ServiceConfig{
-		GeocoderBaseURL:   geocoderSrv.URL,
+		GeocoderBaseURL:   "https://geocoder.test",
+		HTTPClient:        &http.Client{Transport: geocoderTransport},
 		GeocoderUserAgent: "FutbolDigibytePeru/1.0",
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -372,25 +366,23 @@ func TestReverseGeocode_ValidationTimeoutErrors_AndDuenoMiddlewares(t *testing.T
 	jugadorUserID := uuid.New()
 
 	mode := atomic.Int32{} // 0=ok, 1=500, 2=timeout
-	geocoderSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	geocoderTransport := handlerTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch mode.Load() {
 		case 1:
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, `{"error":"upstream down"}`)
 		case 2:
-			time.Sleep(150 * time.Millisecond)
-			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
 		default:
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"display_name":"Malecón Roca, Huacho","address":{"road":"Malecón Roca","city":"Huacho","county":"Huaura","state":"Lima"}}`)
 		}
-	}))
-	defer geocoderSrv.Close()
+	})
 
 	_, redisClient := startMiniValkeyServer(t)
 	svc := geo.NewService(newFakeGeoStore(), geo.NewValkeyCache(redisClient), geo.ServiceConfig{
-		GeocoderBaseURL: geocoderSrv.URL,
-		HTTPClient:      &http.Client{Timeout: 50 * time.Millisecond},
+		GeocoderBaseURL: "https://geocoder.test",
+		HTTPClient:      &http.Client{Transport: geocoderTransport, Timeout: 50 * time.Millisecond},
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	limiter := newFixedRateLimiter()
@@ -571,10 +563,10 @@ func TestExploreComplejos_PostGISAndDegradationWithoutGPS_StrictPrivacy(t *testi
 
 	// Validaciones de entrada públicas -> 400
 	badPublicURLs := []string{
-		"/api/v1/public/complejos?lat=-11.1067",            // falta lng
+		"/api/v1/public/complejos?lat=-11.1067",                    // falta lng
 		"/api/v1/public/complejos?lat=-11.1&lng=-77.6&radio_km=51", // radio > 50
-		"/api/v1/public/complejos?limit=51",                // limit > 50
-		"/api/v1/public/complejos?modalidad=10v10",         // modalidad no soportada
+		"/api/v1/public/complejos?limit=51",                        // limit > 50
+		"/api/v1/public/complejos?modalidad=10v10",                 // modalidad no soportada
 	}
 	for _, u := range badPublicURLs {
 		req := httptest.NewRequest(http.MethodGet, u, nil)

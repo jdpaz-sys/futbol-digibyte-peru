@@ -19,7 +19,6 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/argon2"
 
 	apphttp "github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/http"
@@ -28,8 +27,7 @@ import (
 const (
 	jwtIssuer            = "futbol-digibyte-peru"
 	jwtTokenTypeAccess   = "access"
-	refreshKeyPrefix     = "auth:refresh:"
-	userSessionsPrefix   = "auth:user_sessions:"
+	jwtAudience          = "futbol-digibyte-api"
 	minPasswordLength    = 8
 	maxPasswordLength    = 128
 	argonMemoryKiB       = 47104 // 46 MiB (OWASP Argon2id)
@@ -52,101 +50,13 @@ func init() {
 	dummyArgon2Hash = hash
 }
 
-// SessionStore abstrae el almacenamiento de Refresh Tokens opacos en Valkey.
-type SessionStore interface {
-	SaveRefreshToken(ctx context.Context, tokenHash string, userID uuid.UUID, ttl time.Duration) error
-	ConsumeRefreshToken(ctx context.Context, tokenHash string) (uuid.UUID, error)
-	DeleteRefreshToken(ctx context.Context, tokenHash string) error
-	RevokeAllUserRefreshTokens(ctx context.Context, userID uuid.UUID) error
-}
-
-// ValkeySessionStore almacena sesiones de refresh en Valkey con TTL automático
-// y un índice secundario por usuario para revocación masiva (ej. cambio de contraseña).
-type ValkeySessionStore struct {
-	client *redis.Client
-}
-
-// NewValkeySessionStore crea un almacén de sesiones respaldado por Valkey.
-func NewValkeySessionStore(client *redis.Client) *ValkeySessionStore {
-	return &ValkeySessionStore{client: client}
-}
-
-func (s *ValkeySessionStore) SaveRefreshToken(ctx context.Context, tokenHash string, userID uuid.UUID, ttl time.Duration) error {
-	key := refreshKeyPrefix + tokenHash
-	userSetKey := userSessionsPrefix + userID.String()
-
-	pipe := s.client.Pipeline()
-	pipe.Set(ctx, key, userID.String(), ttl)
-	pipe.SAdd(ctx, userSetKey, tokenHash)
-	pipe.Expire(ctx, userSetKey, ttl)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("error guardando refresh token en Valkey: %w", err)
-	}
-	return nil
-}
-
-// ConsumeRefreshToken lee y elimina atómicamente (GETDEL) el refresh token para garantizar rotación de un solo uso.
-func (s *ValkeySessionStore) ConsumeRefreshToken(ctx context.Context, tokenHash string) (uuid.UUID, error) {
-	key := refreshKeyPrefix + tokenHash
-	rawUserID, err := s.client.GetDel(ctx, key).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return uuid.Nil, ErrInvalidToken
-		}
-		return uuid.Nil, fmt.Errorf("error consumiendo refresh token en Valkey: %w", err)
-	}
-
-	userID, err := uuid.Parse(rawUserID)
-	if err != nil {
-		return uuid.Nil, ErrInvalidToken
-	}
-
-	_ = s.client.SRem(ctx, userSessionsPrefix+userID.String(), tokenHash).Err()
-	return userID, nil
-}
-
-func (s *ValkeySessionStore) DeleteRefreshToken(ctx context.Context, tokenHash string) error {
-	key := refreshKeyPrefix + tokenHash
-	rawUserID, err := s.client.GetDel(ctx, key).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil
-		}
-		return fmt.Errorf("error revocando refresh token en Valkey: %w", err)
-	}
-	if strings.TrimSpace(rawUserID) != "" {
-		_ = s.client.SRem(ctx, userSessionsPrefix+strings.TrimSpace(rawUserID), tokenHash).Err()
-	}
-	return nil
-}
-
-// RevokeAllUserRefreshTokens invalida todos los refresh tokens activos de un usuario en Valkey.
-func (s *ValkeySessionStore) RevokeAllUserRefreshTokens(ctx context.Context, userID uuid.UUID) error {
-	userSetKey := userSessionsPrefix + userID.String()
-	hashes, err := s.client.SMembers(ctx, userSetKey).Result()
-	if err != nil {
-		return fmt.Errorf("error listando sesiones activas en Valkey: %w", err)
-	}
-
-	keys := make([]string, 0, len(hashes)+1)
-	for _, h := range hashes {
-		if strings.TrimSpace(h) != "" {
-			keys = append(keys, refreshKeyPrefix+h)
-		}
-	}
-	keys = append(keys, userSetKey)
-
-	if err := s.client.Del(ctx, keys...).Err(); err != nil {
-		return fmt.Errorf("error revocando sesiones activas en Valkey: %w", err)
-	}
-	return nil
-}
-
 // AccessClaims define las claims JWT del Access Token.
 type AccessClaims struct {
-	Rol        string  `json:"rol"`
-	ComplejoID *string `json:"complejo_id,omitempty"`
-	TokenType  string  `json:"typ"`
+	FamilyID       uuid.UUID `json:"fid"`
+	Rol            string    `json:"rol"`
+	ComplejoID     *string   `json:"complejo_id,omitempty"`
+	TokenType      string    `json:"typ"`
+	SessionVersion int       `json:"sv"`
 	jwt.RegisteredClaims
 }
 
@@ -208,7 +118,7 @@ func (s *Service) Register(ctx context.Context, req RegisterRequest) (UserProfil
 		}
 	}
 
-	passwordHash, err := HashPassword(req.Password)
+	passwordHash, err := HashPasswordContext(ctx, req.Password)
 	if err != nil {
 		return UserProfile{}, fmt.Errorf("error generando hash de contraseña: %w", err)
 	}
@@ -242,13 +152,13 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthTokensRespon
 	user, err := s.repo.FindByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, ErrUserNotFound) {
-			_, _ = VerifyPassword(req.Password, dummyArgon2Hash)
+			_, _ = VerifyPasswordContext(ctx, req.Password, dummyArgon2Hash)
 			return AuthTokensResponse{}, ErrInvalidCredentials
 		}
 		return AuthTokensResponse{}, err
 	}
 
-	valid, err := VerifyPassword(req.Password, user.PasswordHash)
+	valid, err := VerifyPasswordContext(ctx, req.Password, user.PasswordHash)
 	if err != nil || !valid {
 		return AuthTokensResponse{}, ErrInvalidCredentials
 	}
@@ -263,49 +173,42 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthTokensRespon
 	}
 	user.UltimoLoginAt = &lastLogin
 
-	return s.issueSession(ctx, user)
+	return s.issueSession(ctx, user, "", uuid.New(), s.now().Add(s.refreshTTL))
 }
 
 // Refresh valida y rota atómicamente el Refresh Token en Valkey emitiendo un nuevo par de tokens.
 func (s *Service) Refresh(ctx context.Context, req RefreshRequest) (AuthTokensResponse, error) {
 	rawToken := strings.TrimSpace(req.RefreshToken)
 	if rawToken == "" {
-		return AuthTokensResponse{}, &ValidationError{
-			Message: "El refresh_token es obligatorio",
-			Fields:  map[string]string{"refresh_token": "El refresh_token es obligatorio"},
-		}
+		return AuthTokensResponse{}, ErrInvalidToken
 	}
-
-	userID, err := s.sessions.ConsumeRefreshToken(ctx, hashToken(rawToken))
+	replacement, err := generateOpaqueToken()
 	if err != nil {
 		return AuthTokensResponse{}, err
 	}
-
-	user, err := s.repo.FindByID(ctx, userID)
+	session, err := s.sessions.RotateRefreshToken(ctx, hashToken(rawToken), hashToken(replacement))
 	if err != nil {
-		if errors.Is(err, ErrUserNotFound) {
-			return AuthTokensResponse{}, ErrInvalidToken
-		}
 		return AuthTokensResponse{}, err
 	}
-
-	if !user.Activo {
-		return AuthTokensResponse{}, ErrAccountInactive
+	user, err := s.repo.FindByID(ctx, session.UserID)
+	if errors.Is(err, ErrUserNotFound) {
+		return AuthTokensResponse{}, ErrInvalidToken
 	}
-
-	return s.issueSession(ctx, user)
+	if err != nil {
+		return AuthTokensResponse{}, err
+	}
+	if !user.Activo || user.SessionVersion != session.Version {
+		return AuthTokensResponse{}, ErrInvalidToken
+	}
+	return s.issueSession(ctx, user, replacement, session.FamilyID, time.Unix(session.ExpiresAt, 0))
 }
 
 // Logout revoca el Refresh Token en Valkey de manera idempotente.
 func (s *Service) Logout(ctx context.Context, req LogoutRequest) error {
 	rawToken := strings.TrimSpace(req.RefreshToken)
 	if rawToken == "" {
-		return &ValidationError{
-			Message: "El refresh_token es obligatorio",
-			Fields:  map[string]string{"refresh_token": "El refresh_token es obligatorio"},
-		}
+		return nil
 	}
-
 	return s.sessions.DeleteRefreshToken(ctx, hashToken(rawToken))
 }
 
@@ -422,17 +325,17 @@ func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, req Chan
 		return ChangePasswordResponse{}, ErrAccountInactive
 	}
 
-	valid, err := VerifyPassword(req.PasswordActual, user.PasswordHash)
+	valid, err := VerifyPasswordContext(ctx, req.PasswordActual, user.PasswordHash)
 	if err != nil || !valid {
 		return ChangePasswordResponse{}, ErrInvalidCurrentPassword
 	}
 
-	newHash, err := HashPassword(req.PasswordNueva)
+	newHash, err := HashPasswordContext(ctx, req.PasswordNueva)
 	if err != nil {
 		return ChangePasswordResponse{}, fmt.Errorf("error generando hash Argon2id: %w", err)
 	}
 
-	if err := s.repo.UpdatePasswordHash(ctx, userID, newHash); err != nil {
+	if err := s.repo.UpdatePasswordHash(ctx, userID, newHash, user.SessionVersion); err != nil {
 		return ChangePasswordResponse{}, err
 	}
 
@@ -440,7 +343,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, req Chan
 	if s.sessions != nil {
 		revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		if revokeErr := s.sessions.RevokeAllUserRefreshTokens(revokeCtx, userID); revokeErr != nil {
+		if revokeErr := s.sessions.RevokeAllUserRefreshTokens(revokeCtx, userID, user.SessionVersion, s.refreshTTL); revokeErr != nil {
 			if s.logger != nil {
 				s.logger.Warn("auth_change_password_revoke_sessions_error",
 					slog.String("user_id", userID.String()),
@@ -465,6 +368,10 @@ func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, req Chan
 
 // GenerateAccessToken firma un JWT HS256 de corta duración con {UserID, Rol, ComplejoID}.
 func (s *Service) GenerateAccessToken(userID uuid.UUID, rol string, complejoID *uuid.UUID) (string, error) {
+	return s.generateAccessToken(userID, rol, complejoID, 1, uuid.New())
+}
+
+func (s *Service) generateAccessToken(userID uuid.UUID, rol string, complejoID *uuid.UUID, version int, familyID uuid.UUID) (string, error) {
 	now := s.now().UTC()
 
 	var complejoStr *string
@@ -474,11 +381,14 @@ func (s *Service) GenerateAccessToken(userID uuid.UUID, rol string, complejoID *
 	}
 
 	claims := AccessClaims{
-		Rol:        rol,
-		ComplejoID: complejoStr,
-		TokenType:  jwtTokenTypeAccess,
+		FamilyID:       familyID,
+		Rol:            rol,
+		ComplejoID:     complejoStr,
+		TokenType:      jwtTokenTypeAccess,
+		SessionVersion: version,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    jwtIssuer,
+			Audience:  jwt.ClaimStrings{jwtAudience},
 			Subject:   userID.String(),
 			ID:        uuid.NewString(),
 			IssuedAt:  jwt.NewNumericDate(now),
@@ -510,14 +420,16 @@ func (s *Service) ParseAccessToken(tokenString string) (apphttp.AuthUser, error)
 		},
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 		jwt.WithIssuer(jwtIssuer),
+		jwt.WithAudience(jwtAudience),
 		jwt.WithExpirationRequired(),
+		jwt.WithIssuedAt(),
 		jwt.WithTimeFunc(s.now),
 	)
 	if err != nil || !parsed.Valid {
 		return apphttp.AuthUser{}, ErrInvalidToken
 	}
 
-	if claims.TokenType != jwtTokenTypeAccess {
+	if _, err := uuid.Parse(claims.ID); err != nil || claims.FamilyID == uuid.Nil || claims.SessionVersion < 1 || claims.TokenType != jwtTokenTypeAccess {
 		return apphttp.AuthUser{}, ErrInvalidToken
 	}
 	if !isValidRole(claims.Rol) {
@@ -525,7 +437,7 @@ func (s *Service) ParseAccessToken(tokenString string) (apphttp.AuthUser, error)
 	}
 
 	userID, err := uuid.Parse(claims.Subject)
-	if err != nil {
+	if err != nil || userID == uuid.Nil {
 		return apphttp.AuthUser{}, ErrInvalidToken
 	}
 
@@ -539,42 +451,71 @@ func (s *Service) ParseAccessToken(tokenString string) (apphttp.AuthUser, error)
 	}
 
 	return apphttp.AuthUser{
-		UserID:     userID,
-		Rol:        claims.Rol,
-		ComplejoID: complejoID,
+		UserID:         userID,
+		Rol:            claims.Rol,
+		SessionVersion: claims.SessionVersion,
+		FamilyID:       claims.FamilyID,
+		ComplejoID:     complejoID,
 	}, nil
 }
 
-func (s *Service) issueSession(ctx context.Context, user User) (AuthTokensResponse, error) {
+func (s *Service) ValidateAccess(ctx context.Context, identity apphttp.AuthUser) error {
+	if s.sessions == nil || s.sessions.ValidateFamily(ctx, identity.UserID, identity.FamilyID, identity.SessionVersion) != nil {
+		return ErrInvalidToken
+	}
+
+	if repo, ok := s.repo.(*PostgresRepository); ok {
+		return repo.validateAccess(ctx, identity)
+	}
+	user, err := s.repo.FindByID(ctx, identity.UserID)
+	if err != nil || !user.Activo || user.Rol != identity.Rol || user.SessionVersion != identity.SessionVersion {
+		return ErrInvalidToken
+	}
+	return nil
+}
+
+func (s *Service) issueSession(ctx context.Context, user User, refreshToken string, familyID uuid.UUID, expiresAt time.Time) (AuthTokensResponse, error) {
 	complejoID, err := s.resolveComplejoID(ctx, user)
 	if err != nil {
 		return AuthTokensResponse{}, err
 	}
 
-	accessToken, err := s.GenerateAccessToken(user.ID, user.Rol, complejoID)
+	accessToken, err := s.generateAccessToken(user.ID, user.Rol, complejoID, user.SessionVersion, familyID)
 	if err != nil {
 		return AuthTokensResponse{}, err
 	}
 
-	refreshToken, err := generateOpaqueToken()
-	if err != nil {
-		return AuthTokensResponse{}, fmt.Errorf("error generando refresh token: %w", err)
-	}
-
-	if err := s.sessions.SaveRefreshToken(ctx, hashToken(refreshToken), user.ID, s.refreshTTL); err != nil {
-		return AuthTokensResponse{}, err
+	if refreshToken == "" {
+		refreshToken, err = generateOpaqueToken()
+		if err != nil {
+			return AuthTokensResponse{}, fmt.Errorf("error generando refresh token: %w", err)
+		}
+		session := refreshSession{UserID: user.ID, Version: user.SessionVersion, FamilyID: familyID, ExpiresAt: expiresAt.Unix()}
+		if err := s.sessions.SaveRefreshToken(ctx, hashToken(refreshToken), session, s.refreshTTL); err != nil {
+			return AuthTokensResponse{}, err
+		}
 	}
 
 	return AuthTokensResponse{
-		AccessToken:  accessToken,
-		RefreshToken: refreshToken,
-		TokenType:    "Bearer",
-		ExpiresIn:    int64(s.accessTTL.Seconds()),
-		User:         toUserProfile(user, complejoID),
+		AccessToken:   accessToken,
+		RefreshToken:  refreshToken,
+		RefreshMaxAge: max(1, int(expiresAt.Sub(s.now()).Seconds())),
+		TokenType:     "Bearer",
+		ExpiresIn:     int64(s.accessTTL.Seconds()),
+		User:          toUserProfile(user, complejoID),
 	}, nil
 }
 
 func (s *Service) resolveComplejoID(ctx context.Context, user User) (*uuid.UUID, error) {
+	if user.Rol == apphttp.RoleRecepcionista {
+		repo, ok := s.repo.(interface {
+			FindComplejoByRecepcionista(context.Context, uuid.UUID) (*uuid.UUID, error)
+		})
+		if !ok {
+			return nil, ErrInvalidToken
+		}
+		return repo.FindComplejoByRecepcionista(ctx, user.ID)
+	}
 	if user.Rol != apphttp.RoleDueno {
 		return nil, nil
 	}
@@ -582,13 +523,35 @@ func (s *Service) resolveComplejoID(ctx context.Context, user User) (*uuid.UUID,
 }
 
 // HashPassword genera un hash Argon2id en formato estándar PHC.
+var argonSlots = make(chan struct{}, 4)
+
+func deriveArgonKey(ctx context.Context, password string, salt []byte, iterations, memory uint32, parallelism uint8, length uint32) ([]byte, error) {
+	select {
+	case argonSlots <- struct{}{}:
+		defer func() { <-argonSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, length), nil
+}
+
 func HashPassword(password string) (string, error) {
+	return HashPasswordContext(context.Background(), password)
+}
+
+func HashPasswordContext(ctx context.Context, password string) (string, error) {
 	salt := make([]byte, argonSaltLength)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("error generando salt aleatorio: %w", err)
 	}
 
-	hash := argon2.IDKey([]byte(password), salt, argonIterations, argonMemoryKiB, argonParallelism, argonKeyLength)
+	hash, err := deriveArgonKey(ctx, password, salt, argonIterations, argonMemoryKiB, argonParallelism, argonKeyLength)
+	if err != nil {
+		return "", err
+	}
 
 	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
 	b64Hash := base64.RawStdEncoding.EncodeToString(hash)
@@ -600,6 +563,10 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPassword compara en tiempo constante una contraseña contra un hash Argon2id en formato PHC.
 func VerifyPassword(password, encodedHash string) (bool, error) {
+	return VerifyPasswordContext(context.Background(), password, encodedHash)
+}
+
+func VerifyPasswordContext(ctx context.Context, password, encodedHash string) (bool, error) {
 	parts := strings.Split(encodedHash, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
 		return false, errors.New("formato de hash argon2id inválido")
@@ -627,7 +594,13 @@ func VerifyPassword(password, encodedHash string) (bool, error) {
 		return false, errors.New("digest inválido en hash argon2id")
 	}
 
-	derived := argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, uint32(len(expectedHash)))
+	if memory < 8*uint32(parallelism) || memory > 128*1024 || iterations > 6 || parallelism > 4 {
+		return false, errors.New("parámetros argon2id fuera de rango")
+	}
+	derived, err := deriveArgonKey(ctx, password, salt, iterations, memory, parallelism, uint32(len(expectedHash)))
+	if err != nil {
+		return false, err
+	}
 	return subtle.ConstantTimeCompare(derived, expectedHash) == 1, nil
 }
 
@@ -730,7 +703,7 @@ func ValidatePassword(password string) string {
 }
 
 func isValidRole(role string) bool {
-	return role == apphttp.RoleSuperAdmin || role == apphttp.RoleDueno || role == apphttp.RoleJugador
+	return role == apphttp.RoleSuperAdmin || role == apphttp.RoleDueno || role == apphttp.RoleJugador || role == apphttp.RoleRecepcionista
 }
 
 func generateOpaqueToken() (string, error) {

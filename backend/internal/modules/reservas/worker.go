@@ -10,6 +10,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/db"
 )
 
 // PublicCacheInvalidator invalida de forma desacoplada la caché pública por slug en Valkey.
@@ -43,6 +45,8 @@ type MaintenanceStore interface {
 // 1) Cada 30s: expiración de Holds vencidos en estado PENDIENTE_PAGO (sin tocar POR_VALIDAR, Decisión 3).
 // 2) Cada 5m: mantenimiento CU-14 (vencer suscripciones vencidas RN-02, avisos <=3 días y recordatorios <2h).
 type ExpirationWorker struct {
+	retentionRepo       *PostgresRepository
+	retentionStorage    db.FileStorage
 	expirer             HoldExpirer
 	maintenance         MaintenanceStore
 	publicCache         PublicCacheInvalidator
@@ -89,6 +93,11 @@ func (w *ExpirationWorker) WithPublicCacheInvalidator(inv PublicCacheInvalidator
 // WithPushDispatcher inyecta el despachador opcional Web Push para notificaciones emitidas por CU-14.
 func (w *ExpirationWorker) WithPushDispatcher(dispatcher PushDispatcher) *ExpirationWorker {
 	w.pushDispatcher = dispatcher
+	return w
+}
+
+func (w *ExpirationWorker) WithRetencion(repo *PostgresRepository, storage db.FileStorage) *ExpirationWorker {
+	w.retentionRepo, w.retentionStorage = repo, storage
 	return w
 }
 
@@ -280,6 +289,21 @@ func (w *ExpirationWorker) runMaintenanceTick(parentCtx context.Context) {
 
 	tickCtx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
+
+	if w.retentionRepo != nil {
+		messages, alertErr := w.retentionRepo.alertarValidacionDemorada(tickCtx, w.batchSize)
+		if alertErr != nil {
+			w.logger.Error("reservas_sla_error", "error", alertErr)
+		}
+		if w.pushDispatcher != nil {
+			for _, message := range messages {
+				w.pushDispatcher.DispatchAsync(tickCtx, message)
+			}
+		}
+		if err := w.retentionRepo.aplicarRetencion(tickCtx, w.retentionStorage, w.batchSize); err != nil {
+			w.logger.Error("reservas_retencion_error", "error", err)
+		}
+	}
 
 	res, err := w.RunMaintenanceOnce(tickCtx)
 	if err != nil {

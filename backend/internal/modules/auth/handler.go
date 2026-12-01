@@ -13,9 +13,11 @@ import (
 
 // Handler expone los endpoints HTTP del módulo de autenticación bajo /api/v1/auth.
 type Handler struct {
-	service     *Service
-	rateLimiter apphttp.RateLimiter
-	logger      *slog.Logger
+	service        *Service
+	rateLimiter    apphttp.RateLimiter
+	logger         *slog.Logger
+	secureCookie   bool
+	rateMultiplier int
 }
 
 // NewHandler crea el handler HTTP del módulo auth.
@@ -30,30 +32,67 @@ func NewHandler(service *Service, rateLimiter apphttp.RateLimiter, logger *slog.
 	}
 }
 
+func (h *Handler) WithHTTPConfig(production bool, rateMultiplier int) *Handler {
+	h.secureCookie = production
+	h.rateMultiplier = max(1, rateMultiplier)
+	return h
+}
+
+func (h *Handler) authRateLimit(scope string, limit int) func(http.Handler) http.Handler {
+	return apphttp.RateLimit(h.rateLimiter, "auth_"+scope, limit*max(1, h.rateMultiplier), time.Minute, h.logger)
+}
+
+func (h *Handler) allowEmail(w http.ResponseWriter, r *http.Request, scope, rawEmail string, limit int) bool {
+	allowed := false
+	apphttp.RateLimitBy(h.rateLimiter, "auth_"+scope+"_email", limit*max(1, h.rateMultiplier), time.Minute, h.logger,
+		func(r *http.Request) string { return apphttp.ClientIP(r) + ":" + hashToken(NormalizeEmail(rawEmail)) },
+	)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { allowed = true })).ServeHTTP(w, r)
+	return allowed
+}
+
+const refreshCookieName = "refresh_token"
+
+func (h *Handler) refreshCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.SetCookie(w, &http.Cookie{
+		Name: refreshCookieName, Value: value, Path: "/api/v1/auth",
+		HttpOnly: true, Secure: h.secureCookie || r.TLS != nil, SameSite: http.SameSiteLaxMode,
+		MaxAge: maxAge,
+	})
+}
+
+func readRefreshCookie(r *http.Request) string {
+	cookie, err := r.Cookie(refreshCookieName)
+	if err != nil {
+		return ""
+	}
+	return cookie.Value
+}
+
 // RegisterRoutes monta las rutas de /api/v1/auth con rate limiting en endpoints sensibles.
 func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Route("/auth", func(ar chi.Router) {
-		ar.With(apphttp.RateLimit(h.rateLimiter, "auth_register", 5, time.Minute, h.logger)).
+		ar.With(h.authRateLimit("register", 5)).
 			Post("/register", h.Register)
 
-		ar.With(apphttp.RateLimit(h.rateLimiter, "auth_login", 10, time.Minute, h.logger)).
+		ar.With(h.authRateLimit("login", 10)).
 			Post("/login", h.Login)
 
-		ar.With(apphttp.RateLimit(h.rateLimiter, "auth_refresh", 20, time.Minute, h.logger)).
+		ar.With(h.authRateLimit("refresh", 20)).
 			Post("/refresh", h.Refresh)
 
-		ar.With(apphttp.RateLimit(h.rateLimiter, "auth_logout", 20, time.Minute, h.logger)).
+		ar.With(h.authRateLimit("logout", 20)).
 			Post("/logout", h.Logout)
 
-		ar.With(apphttp.RequireAuth(h.service.ParseAccessToken)).
+		ar.With(h.authRateLimit("profile", 30), apphttp.RequireAuth(h.service.ParseAccessToken, h.service.ValidateAccess), apphttp.RequireRole(apphttp.RoleSuperAdmin, apphttp.RoleDueno, apphttp.RoleJugador)).
 			Get("/me", h.Me)
 
-		ar.With(apphttp.RequireAuth(h.service.ParseAccessToken)).
+		ar.With(h.authRateLimit("profile", 30), apphttp.RequireAuth(h.service.ParseAccessToken, h.service.ValidateAccess), apphttp.RequireRole(apphttp.RoleSuperAdmin, apphttp.RoleDueno, apphttp.RoleJugador)).
 			Patch("/me", h.UpdateMe)
 
 		ar.With(
-			apphttp.RequireAuth(h.service.ParseAccessToken),
-			apphttp.RateLimit(h.rateLimiter, "auth_change_password", 5, time.Minute, h.logger),
+			apphttp.RequireAuth(h.service.ParseAccessToken, h.service.ValidateAccess),
+			h.authRateLimit("change_password", 5),
 		).Post("/change-password", h.ChangePassword)
 	})
 }
@@ -66,6 +105,9 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.allowEmail(w, r, "register", req.Email, 3) {
+		return
+	}
 	profile, err := h.service.Register(r.Context(), req)
 	if err != nil {
 		h.handleError(w, err)
@@ -83,41 +125,35 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.allowEmail(w, r, "login", req.Email, 5) {
+		return
+	}
 	tokens, err := h.service.Login(r.Context(), req)
 	if err != nil {
 		h.handleError(w, err)
 		return
 	}
 
+	h.refreshCookie(w, r, tokens.RefreshToken, tokens.RefreshMaxAge)
 	apphttp.WriteJSON(w, http.StatusOK, tokens)
 }
 
 // Refresh maneja POST /api/v1/auth/refresh rotando el Refresh Token en Valkey.
 func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
-	var req RefreshRequest
-	if err := apphttp.DecodeJSON(w, r, &req); err != nil {
-		apphttp.WriteError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
-		return
-	}
-
-	tokens, err := h.service.Refresh(r.Context(), req)
+	tokens, err := h.service.Refresh(r.Context(), RefreshRequest{RefreshToken: readRefreshCookie(r)})
 	if err != nil {
 		h.handleError(w, err)
 		return
 	}
 
+	h.refreshCookie(w, r, tokens.RefreshToken, tokens.RefreshMaxAge)
 	apphttp.WriteJSON(w, http.StatusOK, tokens)
 }
 
 // Logout maneja POST /api/v1/auth/logout revocando el Refresh Token en Valkey.
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
-	var req LogoutRequest
-	if err := apphttp.DecodeJSON(w, r, &req); err != nil {
-		apphttp.WriteError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
-		return
-	}
-
-	if err := h.service.Logout(r.Context(), req); err != nil {
+	h.refreshCookie(w, r, "", -1)
+	if err := h.service.Logout(r.Context(), LogoutRequest{RefreshToken: readRefreshCookie(r)}); err != nil {
 		h.handleError(w, err)
 		return
 	}
@@ -185,6 +221,7 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.refreshCookie(w, r, "", -1)
 	apphttp.WriteJSON(w, http.StatusOK, res)
 }
 
@@ -202,6 +239,8 @@ func (h *Handler) handleError(w http.ResponseWriter, err error) {
 		apphttp.WriteError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Correo o contraseña incorrectos")
 	case errors.Is(err, ErrInvalidCurrentPassword):
 		apphttp.WriteError(w, http.StatusBadRequest, "INVALID_CURRENT_PASSWORD", "La contraseña actual es incorrecta")
+	case errors.Is(err, ErrSessionStateUnavailable):
+		apphttp.WriteError(w, http.StatusServiceUnavailable, "SESSION_STATE_UNAVAILABLE", "Estado de sesión temporalmente no disponible")
 	case errors.Is(err, ErrInvalidToken):
 		apphttp.WriteError(w, http.StatusUnauthorized, "INVALID_TOKEN", "Token inválido o expirado")
 	case errors.Is(err, ErrUserNotFound):

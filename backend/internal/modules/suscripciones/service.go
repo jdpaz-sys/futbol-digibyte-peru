@@ -16,6 +16,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/modules/auth"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -89,10 +90,11 @@ type PublicCacheInvalidator interface {
 
 // Service encapsula la lógica de negocio del módulo B2B suscripciones (Super Admin).
 type Service struct {
-	repo        Repository
-	cache       MetricsCache
-	publicCache PublicCacheInvalidator
-	logger      *slog.Logger
+	metricasFlight singleflight.Group
+	repo           Repository
+	cache          MetricsCache
+	publicCache    PublicCacheInvalidator
+	logger         *slog.Logger
 }
 
 // NewService crea una instancia del servicio de suscripciones.
@@ -339,7 +341,8 @@ func (s *Service) CreateComplejo(ctx context.Context, adminID uuid.UUID, req Cre
 	if rpErr != "" {
 		fields["referencia_pago"] = rpErr
 	}
-	observaciones, obsErr := sanitizeOptionalText(req.Observaciones, 2000)
+	reason := resolveObservacion(req.Motivo, req.Observaciones)
+	observaciones, obsErr := sanitizeOptionalText(&reason, 2000)
 	if obsErr != "" {
 		fields["observaciones"] = obsErr
 	}
@@ -351,7 +354,7 @@ func (s *Service) CreateComplejo(ctx context.Context, adminID uuid.UUID, req Cre
 		}
 	}
 
-	passHash, err := auth.HashPassword(req.Dueno.Password)
+	passHash, err := auth.HashPasswordContext(ctx, req.Dueno.Password)
 	if err != nil {
 		return ComplejoDetalleResponse{}, fmt.Errorf("error generando hash Argon2id del dueño: %w", err)
 	}
@@ -469,7 +472,8 @@ func (s *Service) RenovarSuscripcion(ctx context.Context, adminID, complejoID uu
 	if rpErr != "" {
 		fields["referencia_pago"] = rpErr
 	}
-	observaciones, obsErr := sanitizeOptionalText(req.Observaciones, 2000)
+	reason := resolveObservacion(req.Motivo, req.Observaciones)
+	observaciones, obsErr := sanitizeOptionalText(&reason, 2000)
 	if obsErr != "" {
 		fields["observaciones"] = obsErr
 	}
@@ -543,16 +547,30 @@ func (s *Service) GetMetricasGlobales(ctx context.Context) (MetricasGlobalesResp
 		}
 	}
 
-	metricas, err := s.repo.GetMetricasGlobales(ctx)
-	if err != nil {
-		return MetricasGlobalesResponse{}, err
+	res := s.metricasFlight.DoChan("global", func() (any, error) {
+		queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
+		defer cancel()
+		if s.cache != nil {
+			if cached, err := s.cache.Get(queryCtx); err == nil && cached != nil {
+				return *cached, nil
+			}
+		}
+		metricas, err := s.repo.GetMetricasGlobales(queryCtx)
+		if err == nil && s.cache != nil {
+			_ = s.cache.Set(queryCtx, metricas, metricasCacheTTL)
+		}
+		return metricas, err
+	})
+	select {
+	case <-ctx.Done():
+		return MetricasGlobalesResponse{}, ctx.Err()
+	case result := <-res:
+		if result.Err != nil {
+			return MetricasGlobalesResponse{}, result.Err
+		}
+		return result.Val.(MetricasGlobalesResponse), nil
 	}
 
-	if s.cache != nil {
-		_ = s.cache.Set(ctx, metricas, metricasCacheTTL)
-	}
-
-	return metricas, nil
 }
 
 func (s *Service) invalidateCache(ctx context.Context) {

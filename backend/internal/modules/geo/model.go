@@ -61,6 +61,7 @@ type ReverseGeocodeResult struct {
 // ExploreComplejosFilter agrupa los parámetros de entrada públicos para GET /api/v1/public/complejos.
 // Por privacidad estricta (RN-19 / RNF-04), Lat y Lng existen únicamente en memoria durante la petición.
 type ExploreComplejosFilter struct {
+	Cursor       string
 	Lat          *float64
 	Lng          *float64
 	RadioKm      *float64
@@ -75,6 +76,8 @@ type ExploreComplejosFilter struct {
 
 // ExploreComplejosQuery contiene los parámetros validados y normalizados hacia PostgreSQL/PostGIS.
 type ExploreComplejosQuery struct {
+	CursorMode   bool
+	After        *uuid.UUID
 	UseGPS       bool
 	Lat          float64
 	Lng          float64
@@ -109,12 +112,13 @@ type PublicComplejoItem struct {
 
 // PublicComplejosListResponse envuelve el listado público sin exponer ni persistir ubicación del jugador.
 type PublicComplejosListResponse struct {
-	Items        []PublicComplejoItem `json:"items"`
-	Total        int                  `json:"total"`
-	Limit        int                  `json:"limit"`
-	Offset       int                  `json:"offset"`
-	ModoBusqueda string               `json:"modo_busqueda"`
-	RadioKm      *float64             `json:"radio_km,omitempty"`
+	SiguienteCursor *uuid.UUID           `json:"siguiente_cursor,omitempty"`
+	Items           []PublicComplejoItem `json:"items"`
+	Total           int                  `json:"total"`
+	Limit           int                  `json:"limit"`
+	Offset          int                  `json:"offset"`
+	ModoBusqueda    string               `json:"modo_busqueda"`
+	RadioKm         *float64             `json:"radio_km,omitempty"`
 }
 
 // ComplejoBaseRecord representa la fila base leída internamente para evaluar vigencia RN-02

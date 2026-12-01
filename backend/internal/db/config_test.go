@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const testValidEncKeyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const testValidEncKeyHex = "5a23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func TestLoadConfigRejectsMissingRequiredVars(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
@@ -46,6 +46,8 @@ func TestLoadConfigRejectsInvalidEncryptionKey(t *testing.T) {
 		name string
 		key  string
 	}{
+		{name: "secuencia pública", key: strings.Repeat("0123456789abcdef", 4)},
+		{name: "todo ceros", key: strings.Repeat("0", 64)},
 		{name: "demasiado corta", key: "0123456789abcdef"},
 		{name: "no hexadecimal de 64 chars", key: strings.Repeat("z", 64)},
 		{name: "demasiado larga", key: testValidEncKeyHex + "aa"},
@@ -279,5 +281,26 @@ func TestCredentialsCipherAES256GCM(t *testing.T) {
 	}
 	if _, err := cipherObj.Decrypt([]byte("corto")); !errors.Is(err, ErrInvalidCiphertext) {
 		t.Fatalf("ciphertext truncado debía retornar ErrInvalidCiphertext, obtenido: %v", err)
+	}
+}
+
+func TestLoadConfigRejectsPublicPlaceholders(t *testing.T) {
+	for _, tc := range []struct{ variable, value string }{
+		{"JWT_SECRET", "replace_with"},
+		{"JWT_SECRET", "replace_with_at_least_32_random_characters_secret_key"},
+		{"BOOTSTRAP_ADMIN_PASSWORD", BootstrapAdminPasswordExample},
+	} {
+		t.Run(tc.variable+"/"+tc.value, func(t *testing.T) {
+			t.Setenv("APP_ENV", "development")
+			t.Setenv("DATABASE_URL", "postgres://localhost/test")
+			t.Setenv("VALKEY_PASSWORD", "test-valkey-pass")
+			t.Setenv("JWT_SECRET", "una-clave-de-prueba-con-mas-de-32-caracteres")
+			t.Setenv("CREDENTIALS_ENCRYPTION_KEY", testValidEncKeyHex)
+			t.Setenv(tc.variable, tc.value)
+			_, err := LoadConfig()
+			if err == nil || !strings.Contains(err.Error(), tc.variable) {
+				t.Fatalf("se esperaba el rechazo de %s, obtenido %v", tc.variable, err)
+			}
+		})
 	}
 }

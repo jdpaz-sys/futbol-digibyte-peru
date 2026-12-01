@@ -90,6 +90,7 @@ const complejoSelectBase = `
 		c.publicado,
 		c.unidad_reserva_min,
 		c.hold_duracion_min,
+		c.modalidad_pago, c.margen_anticipacion_min, c.exigir_adelanto_si_4_faltas,
 		c.tipo_adelanto,
 		c.valor_adelanto::float8,
 		c.horas_min_cancelacion,
@@ -101,7 +102,7 @@ const complejoSelectBase = `
 		(SELECT COUNT(*) FROM canchas ca WHERE ca.complejo_id = c.id AND ca.activa = true)::int AS canchas_activas,
 		(SELECT COUNT(*) FROM horarios_atencion h WHERE h.complejo_id = c.id AND h.cerrado = false)::int AS horarios_abiertos,
 		(SELECT COUNT(*) FROM tarifas_franja t WHERE t.complejo_id = c.id AND t.activa = true)::int AS tarifas_activas,
-		(SELECT COUNT(*) FROM metodos_pago_complejo m WHERE m.complejo_id = c.id AND m.activo = true)::int AS metodos_pago_activos
+		(SELECT COUNT(*) FROM metodos_pago_complejo m WHERE m.complejo_id = c.id AND m.activo = true AND m.tipo IN ('YAPE', 'PLIN', 'TRANSFERENCIA'))::int AS metodos_pago_activos
 	FROM complejos c
 	WHERE c.id = $1`
 
@@ -157,7 +158,10 @@ func (r *PostgresRepository) UpdateComplejo(ctx context.Context, params UpdateCo
 			tipo_adelanto = $15,
 			valor_adelanto = $16::numeric(10,2),
 			horas_min_cancelacion = $17,
-			terminos_reserva = $18
+			terminos_reserva = $18,
+			modalidad_pago = COALESCE($19, modalidad_pago),
+			margen_anticipacion_min = COALESCE($20, margen_anticipacion_min),
+			exigir_adelanto_si_4_faltas = COALESCE($21, exigir_adelanto_si_4_faltas)
 		WHERE id = $1
 		RETURNING id`
 
@@ -181,6 +185,9 @@ func (r *PostgresRepository) UpdateComplejo(ctx context.Context, params UpdateCo
 		formatDecimal(params.ValorAdelanto),
 		params.HorasMinCancelacion,
 		params.TerminosReserva,
+		params.ModalidadPago,
+		params.MargenAnticipacionMin,
+		params.ExigirAdelantoSi4Faltas,
 	).Scan(&updatedID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -192,6 +199,12 @@ func (r *PostgresRepository) UpdateComplejo(ctx context.Context, params UpdateCo
 	perfil, err := queryComplejoPerfil(ctx, tx, complejoSelectBase, params.ComplejoID)
 	if err != nil {
 		return ComplejoPerfil{}, err
+	}
+
+	if perfil.Publicado && (params.ModalidadPago != nil || params.ExigirAdelantoSi4Faltas != nil) {
+		if err := requirePublishedPaymentMethod(ctx, tx, perfil.ID); err != nil {
+			return ComplejoPerfil{}, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -210,7 +223,10 @@ func (r *PostgresRepository) PublishComplejo(ctx context.Context, complejoID uui
 		_ = tx.Rollback(ctx)
 	}()
 
-	perfil, err := queryComplejoPerfil(ctx, tx, complejoSelectBase+"\n\tFOR UPDATE", complejoID)
+	if _, err := lockComplejoPublicado(ctx, tx, complejoID); err != nil {
+		return ComplejoPerfil{}, err
+	}
+	perfil, err := queryComplejoPerfil(ctx, tx, complejoSelectBase, complejoID)
 	if err != nil {
 		return ComplejoPerfil{}, err
 	}
@@ -300,6 +316,9 @@ func queryComplejoPerfil(ctx context.Context, q rowScanner, query string, comple
 		&perfil.Publicado,
 		&perfil.UnidadReservaMin,
 		&perfil.HoldDuracionMin,
+		&perfil.ModalidadPago,
+		&perfil.MargenAnticipacionMin,
+		&perfil.ExigirAdelantoSi4Faltas,
 		&perfil.TipoAdelanto,
 		&perfil.ValorAdelanto,
 		&perfil.HorasMinCancelacion,
@@ -458,6 +477,15 @@ func (r *PostgresRepository) CreateCancha(ctx context.Context, c Cancha) (Cancha
 }
 
 func (r *PostgresRepository) UpdateCancha(ctx context.Context, c Cancha) (Cancha, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Cancha{}, err
+	}
+	defer tx.Rollback(ctx)
+	published, err := lockComplejoPublicado(ctx, tx, c.ComplejoID)
+	if err != nil {
+		return Cancha{}, err
+	}
 	const query = `
 		UPDATE canchas
 		SET
@@ -476,7 +504,7 @@ func (r *PostgresRepository) UpdateCancha(ctx context.Context, c Cancha) (Cancha
 			foto_url, foto_storage_key, orden, activa, created_at, updated_at`
 
 	var out Cancha
-	err := r.pool.QueryRow(ctx, query,
+	err = tx.QueryRow(ctx, query,
 		c.ID,
 		c.ComplejoID,
 		c.Nombre,
@@ -509,10 +537,24 @@ func (r *PostgresRepository) UpdateCancha(ctx context.Context, c Cancha) (Cancha
 		}
 		return Cancha{}, mapPgError(err)
 	}
-	return out, nil
+	if published && !out.Activa {
+		if err := requireCanchaActiva(ctx, tx, out.ComplejoID); err != nil {
+			return Cancha{}, err
+		}
+	}
+	return out, tx.Commit(ctx)
 }
 
 func (r *PostgresRepository) DeactivateCancha(ctx context.Context, complejoID, canchaID uuid.UUID) (Cancha, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Cancha{}, err
+	}
+	defer tx.Rollback(ctx)
+	published, err := lockComplejoPublicado(ctx, tx, complejoID)
+	if err != nil {
+		return Cancha{}, err
+	}
 	const query = `
 		UPDATE canchas
 		SET activa = false
@@ -522,7 +564,7 @@ func (r *PostgresRepository) DeactivateCancha(ctx context.Context, complejoID, c
 			foto_url, foto_storage_key, orden, activa, created_at, updated_at`
 
 	var out Cancha
-	err := r.pool.QueryRow(ctx, query, canchaID, complejoID).Scan(
+	err = tx.QueryRow(ctx, query, canchaID, complejoID).Scan(
 		&out.ID,
 		&out.ComplejoID,
 		&out.Nombre,
@@ -543,7 +585,33 @@ func (r *PostgresRepository) DeactivateCancha(ctx context.Context, complejoID, c
 		}
 		return Cancha{}, mapPgError(err)
 	}
-	return out, nil
+	if published && !out.Activa {
+		if err := requireCanchaActiva(ctx, tx, out.ComplejoID); err != nil {
+			return Cancha{}, err
+		}
+	}
+	return out, tx.Commit(ctx)
+}
+
+func lockComplejoPublicado(ctx context.Context, tx pgx.Tx, complejoID uuid.UUID) (bool, error) {
+	var published bool
+	err := tx.QueryRow(ctx, `SELECT publicado FROM complejos WHERE id = $1 FOR UPDATE`, complejoID).Scan(&published)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrComplejoNotFound
+	}
+	return published, err
+}
+
+func requireCanchaActiva(ctx context.Context, tx pgx.Tx, complejoID uuid.UUID) error {
+	var exists bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM canchas WHERE complejo_id = $1 AND activa)`, complejoID).Scan(&exists)
+	if err == nil && !exists {
+		return &PublishRequirementsError{
+			Message:             "El complejo publicado requiere al menos una cancha activa",
+			RequisitosFaltantes: []RequisitoPublicacion{{Codigo: ReqCanchaActivaRequerida, Mensaje: "Conserva al menos una cancha activa o despublica el complejo"}},
+		}
+	}
+	return err
 }
 
 // ---------- Horarios de Atención ----------
@@ -1098,6 +1166,15 @@ func (r *PostgresRepository) CreateMetodoPago(ctx context.Context, p SaveMetodoP
 }
 
 func (r *PostgresRepository) UpdateMetodoPago(ctx context.Context, p SaveMetodoPagoParams) (MetodoPago, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return MetodoPago{}, err
+	}
+	defer tx.Rollback(ctx)
+	published, err := lockComplejoPublicado(ctx, tx, p.ComplejoID)
+	if err != nil {
+		return MetodoPago{}, err
+	}
 	query := `
 		UPDATE metodos_pago_complejo
 		SET
@@ -1115,7 +1192,7 @@ func (r *PostgresRepository) UpdateMetodoPago(ctx context.Context, p SaveMetodoP
 		WHERE id = $1 AND complejo_id = $2
 		RETURNING` + metodoPagoColumns
 
-	m, err := scanMetodoPago(r.pool.QueryRow(ctx, query,
+	m, err := scanMetodoPago(tx.QueryRow(ctx, query,
 		p.ID,
 		p.ComplejoID,
 		p.Etiqueta,
@@ -1137,24 +1214,60 @@ func (r *PostgresRepository) UpdateMetodoPago(ctx context.Context, p SaveMetodoP
 		}
 		return MetodoPago{}, mapPgError(err)
 	}
-	return m, nil
+	if published && !m.Activo && (m.Tipo == "YAPE" || m.Tipo == "PLIN" || m.Tipo == "TRANSFERENCIA") {
+		if err := requirePublishedPaymentMethod(ctx, tx, m.ComplejoID); err != nil {
+			return MetodoPago{}, err
+		}
+	}
+	return m, tx.Commit(ctx)
 }
 
 func (r *PostgresRepository) DeactivateMetodoPago(ctx context.Context, complejoID, metodoID uuid.UUID) (MetodoPago, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return MetodoPago{}, err
+	}
+	defer tx.Rollback(ctx)
+	published, err := lockComplejoPublicado(ctx, tx, complejoID)
+	if err != nil {
+		return MetodoPago{}, err
+	}
 	query := `
 		UPDATE metodos_pago_complejo
 		SET activo = false
 		WHERE id = $1 AND complejo_id = $2
 		RETURNING` + metodoPagoColumns
 
-	m, err := scanMetodoPago(r.pool.QueryRow(ctx, query, metodoID, complejoID))
+	m, err := scanMetodoPago(tx.QueryRow(ctx, query, metodoID, complejoID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return MetodoPago{}, ErrMetodoPagoNotFound
 		}
 		return MetodoPago{}, mapPgError(err)
 	}
-	return m, nil
+	if published && !m.Activo && (m.Tipo == "YAPE" || m.Tipo == "PLIN" || m.Tipo == "TRANSFERENCIA") {
+		if err := requirePublishedPaymentMethod(ctx, tx, m.ComplejoID); err != nil {
+			return MetodoPago{}, err
+		}
+	}
+	return m, tx.Commit(ctx)
+}
+
+func requirePublishedPaymentMethod(ctx context.Context, tx pgx.Tx, complejoID uuid.UUID) error {
+	var missing bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM complejos c WHERE c.id = $1 AND c.publicado
+		  AND (c.modalidad_pago = 'CON_ADELANTO' OR c.exigir_adelanto_si_4_faltas)
+		  AND NOT EXISTS (SELECT 1 FROM metodos_pago_complejo m WHERE m.complejo_id = c.id AND m.activo
+		    AND m.tipo IN ('YAPE', 'PLIN', 'TRANSFERENCIA'))
+	)`, complejoID).Scan(&missing)
+	if err == nil && missing {
+		return &PublishRequirementsError{
+			Message:             "El complejo publicado requiere un método digital para cobros de adelanto",
+			RequisitosFaltantes: []RequisitoPublicacion{{Codigo: ReqMetodoPagoActivoRequerido, Mensaje: "Configura un Yape, Plin o cuenta de transferencia activa"}},
+		}
+	}
+	return err
 }
 
 func scanMetodoPago(row pgx.Row) (MetodoPago, error) {

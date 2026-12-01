@@ -1,13 +1,17 @@
 package apphttp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -16,9 +20,10 @@ import (
 )
 
 const (
-	RoleSuperAdmin = "SUPER_ADMIN"
-	RoleDueno      = "DUENO"
-	RoleJugador    = "JUGADOR"
+	RoleSuperAdmin    = "SUPER_ADMIN"
+	RoleDueno         = "DUENO"
+	RoleJugador       = "JUGADOR"
+	RoleRecepcionista = "RECEPCIONISTA"
 
 	maxJSONBodyBytes int64 = 1 << 20 // 1 MiB
 )
@@ -42,17 +47,23 @@ type ErrorResponse struct {
 
 // RouterConfig agrupa las dependencias necesarias para construir el router principal.
 type RouterConfig struct {
-	CORSAllowedOrigins []string
-	Logger             *slog.Logger
-	HealthHandler      http.HandlerFunc
-	TokenParser        TokenParser
-	TenantChecker      TenantOwnershipChecker
-	MountV1            func(r chi.Router)
-	MountPublic        func(r chi.Router)
-	MountAdmin         func(r chi.Router)
-	MountDueno         func(r chi.Router)
-	MountJugador       func(r chi.Router)
-	MountAuthenticated func(r chi.Router)
+	CORSAllowedOrigins  []string
+	Development         bool
+	TrustedProxyCIDRs   []netip.Prefix
+	RateLimiter         RateLimiter
+	RateLimitMultiplier int
+	Logger              *slog.Logger
+	HealthHandler       http.HandlerFunc
+	TokenParser         TokenParser
+	ValidateAccess      func(context.Context, AuthUser) error
+	TenantChecker       TenantOwnershipChecker
+	MountV1             func(r chi.Router)
+	MountPublic         func(r chi.Router)
+	MountAdmin          func(r chi.Router)
+	MountDueno          func(r chi.Router)
+	MountRecepcionista  func(r chi.Router)
+	MountJugador        func(r chi.Router)
+	MountAuthenticated  func(r chi.Router)
 }
 
 // NewRouter construye el router chi/v5 con middlewares globales y prefijo /api/v1.
@@ -64,24 +75,38 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 
 	r := chi.NewRouter()
 
-	allowedOrigins := cfg.CORSAllowedOrigins
-	if len(allowedOrigins) == 0 {
-		allowedOrigins = []string{"http://localhost:3000"}
+	allowOrigin := func(origin string) bool {
+		return slices.Contains(cfg.CORSAllowedOrigins, origin) && origin != "*" || cfg.Development && developmentOrigin(origin)
 	}
 
 	r.Use(chimw.RequestID)
-	r.Use(chimw.RealIP)
+	r.Use(TrustedClientIP(cfg.TrustedProxyCIDRs))
 	r.Use(requestLogger(logger))
 	r.Use(jsonRecoverer(logger))
 	r.Use(securityHeaders)
 	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins:   allowedOrigins,
+		AllowOriginFunc: func(_ *http.Request, origin string) bool {
+			return allowOrigin(origin)
+		},
 		AllowedMethods:   []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
 		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-Complejo-ID", "X-Request-ID"},
 		ExposedHeaders:   []string{"X-Request-ID", "X-RateLimit-Limit", "X-RateLimit-Remaining", "Retry-After"},
 		AllowCredentials: true,
 		MaxAge:           300,
 	}))
+
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && (r.URL.Path == "/api/v1/auth/refresh" || r.URL.Path == "/api/v1/auth/logout") {
+				origin := r.Header.Get("Origin")
+				if origin != "" && !allowOrigin(origin) && !sameRequestOrigin(r, origin, !cfg.Development) {
+					WriteError(w, http.StatusForbidden, "ORIGIN_FORBIDDEN", "Origen de solicitud no autorizado")
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, "NOT_FOUND", "Recurso no encontrado")
@@ -105,29 +130,43 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		}
 		if cfg.MountAdmin != nil {
 			v1.Route("/admin", func(admin chi.Router) {
-				admin.Use(RequireAuth(cfg.TokenParser))
+				admin.Use(RateLimit(cfg.RateLimiter, "admin", 60*max(1, cfg.RateLimitMultiplier), time.Minute, logger))
+				admin.Use(RequireAuth(cfg.TokenParser, cfg.ValidateAccess))
 				admin.Use(RequireRole(RoleSuperAdmin))
 				cfg.MountAdmin(admin)
 			})
 		}
 		if cfg.MountDueno != nil {
 			v1.Route("/dueno", func(dueno chi.Router) {
-				dueno.Use(RequireAuth(cfg.TokenParser))
+				dueno.Use(RequireAuth(cfg.TokenParser, cfg.ValidateAccess))
 				dueno.Use(RequireRole(RoleDueno))
 				dueno.Use(RequireTenant(cfg.TenantChecker))
 				cfg.MountDueno(dueno)
 			})
 		}
+		if cfg.MountRecepcionista != nil {
+			v1.Route("/recepcionista", func(r chi.Router) {
+				r.Use(RequireAuth(cfg.TokenParser, cfg.ValidateAccess))
+				r.Use(RequireRole(RoleRecepcionista))
+				r.Use(RequireTenant(cfg.TenantChecker))
+				r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+					WriteError(w, http.StatusForbidden, "FORBIDDEN", "Operación restringida")
+				})
+				cfg.MountRecepcionista(r)
+			})
+		}
+
 		if cfg.MountJugador != nil {
 			v1.Route("/jugador", func(jugador chi.Router) {
-				jugador.Use(RequireAuth(cfg.TokenParser))
+				jugador.Use(RequireAuth(cfg.TokenParser, cfg.ValidateAccess))
 				jugador.Use(RequireRole(RoleJugador))
 				cfg.MountJugador(jugador)
 			})
 		}
 		if cfg.MountAuthenticated != nil {
 			v1.Group(func(authed chi.Router) {
-				authed.Use(RequireAuth(cfg.TokenParser))
+				authed.Use(RequireAuth(cfg.TokenParser, cfg.ValidateAccess))
+				authed.Use(RequireRole(RoleSuperAdmin, RoleDueno, RoleJugador))
 				cfg.MountAuthenticated(authed)
 			})
 		}
@@ -277,4 +316,26 @@ func jsonRecoverer(logger *slog.Logger) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func developmentOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil ||
+		u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Port() != "3000" {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" || host == "127.0.0.1" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && netip.MustParsePrefix("192.168.0.0/16").Contains(ip)
+}
+
+func sameRequestOrigin(r *http.Request, origin string, allowTLSProxy bool) bool {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return origin == scheme+"://"+r.Host || (allowTLSProxy && origin == "https://"+r.Host)
 }

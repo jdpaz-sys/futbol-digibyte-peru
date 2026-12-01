@@ -55,12 +55,14 @@ func (h *Handler) RegisterPublicRoutes(public chi.Router) {
 
 // RegisterJugadorRoutes monta las rutas protegidas con RequireAuth + RequireRole("JUGADOR") bajo /api/v1/jugador.
 func (h *Handler) RegisterJugadorRoutes(jugador chi.Router) {
+	jugador.Post("/complejos/{slug}/cotizar", h.handleCotizar)
 	jugador.With(apphttp.RateLimit(h.rateLimiter, createReservaRateScope, createReservaRateLimit, createReservaRateWindow, h.logger)).
 		Post("/reservas", h.handleCreateReserva)
 	jugador.Post("/reservas/{reservaID}/comprobante", h.handleUploadComprobante)
 	jugador.Get("/reservas", h.handleListJugadorReservas)
 	jugador.Get("/reservas/{reservaID}", h.handleGetJugadorReservaDetail)
 	jugador.Post("/reservas/{reservaID}/cancelar", h.handleCancelReservaJugador)
+	jugador.Post("/reservas/{reservaID}/no-podre-asistir", h.handleAvisoNoAsistencia)
 	jugador.Post("/reservas/{reservaID}/reprogramar", h.handleReprogramarJugador)
 }
 
@@ -443,6 +445,18 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, r *http.Request, even
 		apphttp.WriteError(w, http.StatusBadRequest, "INVALID_FILE_TYPE", err.Error())
 	case errors.Is(err, ErrNotificacionNotFound):
 		apphttp.WriteError(w, http.StatusNotFound, "NOTIFICACION_NOT_FOUND", err.Error())
+	case errors.Is(err, ErrCheckinTemprano):
+		apphttp.WriteError(w, http.StatusUnprocessableEntity, "CHECKIN_TEMPRANO", err.Error())
+	case errors.Is(err, ErrNoShowFueraVentana):
+		apphttp.WriteError(w, http.StatusUnprocessableEntity, "NO_SHOW_FUERA_VENTANA", err.Error())
+	case errors.Is(err, ErrLimiteReprogramaciones):
+		apphttp.WriteError(w, http.StatusUnprocessableEntity, "LIMITE_REPROGRAMACIONES", err.Error())
+	case errors.Is(err, ErrMontoNoConciliado):
+		apphttp.WriteError(w, http.StatusUnprocessableEntity, "MONTO_NO_CONCILIADO", err.Error())
+	case errors.Is(err, ErrPushSubscriptionLimit):
+		apphttp.WriteError(w, http.StatusUnprocessableEntity, "PUSH_SUBSCRIPTION_LIMIT", err.Error())
+	case errors.Is(err, ErrPushEndpointConflict):
+		apphttp.WriteError(w, http.StatusConflict, "PUSH_ENDPOINT_CONFLICT", err.Error())
 	case errors.Is(err, ErrPushSubscriptionNotFound):
 		apphttp.WriteError(w, http.StatusNotFound, "PUSH_SUBSCRIPTION_NOT_FOUND", err.Error())
 	case errors.Is(err, context.Canceled):

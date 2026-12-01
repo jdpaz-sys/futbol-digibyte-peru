@@ -66,6 +66,24 @@ func (s *Service) ListDuenoReservas(ctx context.Context, complejoID uuid.UUID, f
 		}
 	}
 
+	if estado != "" && (estado == EstadoPendientePago || estado == EstadoPorValidar || estado == EstadoConfirmada) == filter.Historial {
+		fields["estado"] = "El estado no pertenece a esta consulta"
+	}
+	if filter.Historial {
+		today, _ := ParseFechaLima(s.now().In(limaLocation).Format(time.DateOnly))
+		if hastaEndPtr == nil {
+			end := today.AddDate(0, 0, 1)
+			hastaEndPtr = &end
+		}
+		if desdePtr == nil {
+			start := hastaEndPtr.AddDate(0, 0, -30)
+			desdePtr = &start
+		}
+		if !desdePtr.Before(*hastaEndPtr) || hastaEndPtr.After(desdePtr.AddDate(0, 0, 90)) {
+			fields["fecha_hasta"] = "El historial requiere un rango válido de máximo 90 días"
+		}
+	}
+
 	origen := strings.ToUpper(strings.TrimSpace(filter.Origen))
 	if origen != "" {
 		if _, ok := validOrigenes[origen]; !ok {
@@ -92,13 +110,14 @@ func (s *Service) ListDuenoReservas(ctx context.Context, complejoID uuid.UUID, f
 	}
 
 	items, total, err := s.repo.ListDuenoReservas(ctx, complejoID, DuenoReservasQueryParams{
-		Desde:    desdePtr,
-		HastaEnd: hastaEndPtr,
-		CanchaID: filter.CanchaID,
-		Estado:   estado,
-		Origen:   origen,
-		Limit:    limit,
-		Offset:   filter.Offset,
+		Historial: filter.Historial,
+		Desde:     desdePtr,
+		HastaEnd:  hastaEndPtr,
+		CanchaID:  filter.CanchaID,
+		Estado:    estado,
+		Origen:    origen,
+		Limit:     limit,
+		Offset:    filter.Offset,
 	})
 	if err != nil {
 		return DuenoReservasListResponse{}, err
@@ -161,8 +180,8 @@ func (s *Service) RechazarComprobante(ctx context.Context, complejoID, reservaID
 			ComplejoID: &cID,
 			ReservaID:  &rID,
 			Tipo:       NotifComprobanteRechazado,
-			Titulo:     "Comprobante rechazado",
-			Mensaje:    fmt.Sprintf("Tu comprobante fue rechazado: %s", motivo),
+			Titulo:     "Reserva rechazada",
+			Mensaje:    fmt.Sprintf("Tu solicitud fue rechazada: %s", motivo),
 		})
 	}
 	return detail, nil
@@ -359,7 +378,7 @@ func (s *Service) MarkNoShow(ctx context.Context, complejoID, reservaID, duenoUs
 }
 
 // CancelReservaJugador cancela una reserva del jugador respetando ventana RN-13 y reembolso RN-14.
-func (s *Service) CancelReservaJugador(ctx context.Context, jugadorID, reservaID uuid.UUID, req CancelarReservaRequest) (JugadorReservaDetail, error) {
+func (s *Service) cancelReservaJugador(ctx context.Context, jugadorID, reservaID uuid.UUID, req CancelarReservaRequest, aviso bool) (JugadorReservaDetail, error) {
 	motivo := strings.TrimSpace(req.Motivo)
 	if utf8.RuneCountInString(motivo) > 500 {
 		return JugadorReservaDetail{}, &ValidationError{
@@ -367,7 +386,15 @@ func (s *Service) CancelReservaJugador(ctx context.Context, jugadorID, reservaID
 			Fields:  map[string]string{"motivo": "motivo no puede exceder 500 caracteres"},
 		}
 	}
-	return s.repo.CancelReservaJugadorTx(ctx, jugadorID, reservaID, motivo)
+	if !aviso {
+		return s.repo.CancelReservaJugadorTx(ctx, jugadorID, reservaID, motivo)
+	}
+	detail, err := s.repo.AvisarNoAsistenciaTx(ctx, jugadorID, reservaID, motivo)
+	if err == nil && detail.DuenoNotificacionID != uuid.Nil {
+		s.dispatchPushAsync(ctx, PushMessage{UsuarioID: detail.DuenoNotificacionID, ReservaID: &reservaID,
+			Tipo: NotifReservaCancelada, Titulo: "Reserva cancelada por jugador", Mensaje: "El jugador avisó que no podrá asistir. La cancha está disponible."})
+	}
+	return detail, err
 }
 
 // CancelReservaDueno exige motivo obligatorio para cancelar cualquier reserva activa del complejo.

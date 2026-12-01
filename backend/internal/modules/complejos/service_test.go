@@ -604,10 +604,10 @@ func mustNewTestCipher(t *testing.T) *db.CredentialsCipher {
 	return c
 }
 
-func ptrStr(s string) *string    { return &s }
-func ptrInt(v int) *int          { return &v }
-func ptrF64(v float64) *float64  { return &v }
-func ptrBool(v bool) *bool       { return &v }
+func ptrStr(s string) *string   { return &s }
+func ptrInt(v int) *int         { return &v }
+func ptrF64(v float64) *float64 { return &v }
+func ptrBool(v bool) *bool      { return &v }
 
 // ---------- Pruebas unitarias ----------
 
@@ -1410,5 +1410,24 @@ func TestMultimediaEndpointsPublicSecurityAndCacheInvalidation(t *testing.T) {
 	inv.err = errors.New("valkey down")
 	if _, err := svc.UpdateComplejo(ctx, complejoID, UpdateComplejoRequest{Nombre: ptrStr("Complejo Actualizado")}); err != nil {
 		t.Fatalf("fallo puntual de Valkey no debía romper UpdateComplejo: %v", err)
+	}
+}
+
+func TestPublicarSinMetodoDigitalSegunModalidad(t *testing.T) {
+	repo := newMemoryRepo()
+	venue := repo.seedComplejo(uuid.New(), uuid.New(), "Recinto")
+	lat, lng := -11.10, -77.60
+	direccion, terminos := "Calle Lima", "Términos de prueba"
+	venue.Lat, venue.Lng, venue.DireccionEscrita, venue.TerminosReserva = &lat, &lng, &direccion, &terminos
+	venue.ModalidadPago = "SIN_ADELANTO"
+	counts := ChecklistCounts{CanchasActivas: 1, HorariosAbiertos: 1, TarifasActivas: 1}
+	if !EvaluatePublishChecklist(venue, counts).ListoParaPublicar {
+		t.Fatal("el pago íntegro en recinto exige un método digital")
+	}
+	venue.ExigirAdelantoSi4Faltas = true
+	checklist := EvaluatePublishChecklist(venue, counts)
+	if checklist.ListoParaPublicar || len(checklist.RequisitosFaltantes) != 1 ||
+		checklist.RequisitosFaltantes[0].Codigo != ReqMetodoPagoActivoRequerido {
+		t.Fatalf("checklist con regla de faltas: %+v", checklist)
 	}
 }

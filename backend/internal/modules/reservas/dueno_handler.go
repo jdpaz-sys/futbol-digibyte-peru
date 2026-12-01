@@ -14,20 +14,34 @@ import (
 // RegisterDuenoRoutes monta las rutas de operación diaria del dueño bajo /api/v1/dueno
 // (ya protegidas por RequireAuth + RequireRole("DUENO") + RequireTenant).
 func (h *Handler) RegisterDuenoRoutes(dueno chi.Router) {
-	dueno.Get("/reservas", h.handleListDuenoReservas)
-	dueno.Post("/reservas/externas", h.handleCreateExterna)
-	dueno.Get("/reservas/qr/{codigoQR}", h.handleGetDuenoReservaByQR)
-	dueno.Post("/reservas/{reservaID}/aprobar", h.handleAprobarComprobante)
-	dueno.Post("/reservas/{reservaID}/rechazar", h.handleRechazarComprobante)
-	dueno.Post("/reservas/{reservaID}/checkin", h.handleCheckinReserva)
+	h.RegisterRecepcionistaRoutes(dueno)
+	dueno.Get("/reservas/historial", h.handleListHistorial)
 	dueno.Post("/reservas/{reservaID}/no-show", h.handleMarkNoShow)
 	dueno.Post("/reservas/{reservaID}/cancelar", h.handleCancelReservaDueno)
 	dueno.Post("/reservas/{reservaID}/reembolso-resuelto", h.handleMarkReembolsoResuelto)
 	dueno.Post("/reservas/{reservaID}/reprogramar", h.handleReprogramarDueno)
-	dueno.Post("/bloqueos", h.handleCreateBloqueo)
+}
+
+func (h *Handler) RegisterRecepcionistaRoutes(r chi.Router) {
+	r.Get("/reservas", h.handleListDuenoReservas)
+	r.Get("/comprobantes/{comprobanteID}/evidencia", h.handleGetComprobanteEvidencia)
+	r.Post("/reservas/externas", h.handleCreateExterna)
+	r.Get("/reservas/qr/{codigoQR}", h.handleGetDuenoReservaByQR)
+	r.Post("/reservas/{reservaID}/aprobar", h.handleAprobarComprobante)
+	r.Post("/reservas/{reservaID}/rechazar", h.handleRechazarComprobante)
+	r.Post("/reservas/{reservaID}/checkin", h.handleCheckinReserva)
+	r.Post("/bloqueos", h.handleCreateBloqueo)
+}
+
+func (h *Handler) handleListHistorial(w http.ResponseWriter, r *http.Request) {
+	h.listDuenoReservas(w, r, true)
 }
 
 func (h *Handler) handleListDuenoReservas(w http.ResponseWriter, r *http.Request) {
+	h.listDuenoReservas(w, r, false)
+}
+
+func (h *Handler) listDuenoReservas(w http.ResponseWriter, r *http.Request, historial bool) {
 	complejoID, ok := apphttp.TenantIDFromContext(r.Context())
 	if !ok {
 		apphttp.WriteError(w, http.StatusForbidden, "TENANT_REQUIRED", "Contexto de complejo requerido")
@@ -38,6 +52,7 @@ func (h *Handler) handleListDuenoReservas(w http.ResponseWriter, r *http.Request
 	fields := make(map[string]string)
 
 	filter := ListDuenoReservasFilter{
+		Historial:  historial,
 		FechaDesde: q.Get("fecha_desde"),
 		FechaHasta: q.Get("fecha_hasta"),
 		Estado:     q.Get("estado"),
@@ -80,6 +95,15 @@ func (h *Handler) handleListDuenoReservas(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		h.writeServiceError(w, r, "dueno_list_reservas_error", err)
 		return
+	}
+
+	if user, ok := apphttp.AuthUserFromContext(r.Context()); ok && user.Rol == apphttp.RoleRecepcionista {
+		for _, item := range res.Items {
+			if item.UltimoComprobantePendiente != nil && item.UltimoComprobantePendiente.EvidenciaEndpoint != nil {
+				url := "/api/v1/recepcionista/comprobantes/" + item.UltimoComprobantePendiente.ID.String() + "/evidencia"
+				item.UltimoComprobantePendiente.EvidenciaEndpoint = &url
+			}
+		}
 	}
 
 	apphttp.WriteJSON(w, http.StatusOK, res)
@@ -320,7 +344,15 @@ func (h *Handler) handleReprogramarDueno(w http.ResponseWriter, r *http.Request)
 	apphttp.WriteJSON(w, http.StatusOK, res)
 }
 
+func (h *Handler) handleAvisoNoAsistencia(w http.ResponseWriter, r *http.Request) {
+	h.cancelReservaJugador(w, r, true)
+}
+
 func (h *Handler) handleCancelReservaJugador(w http.ResponseWriter, r *http.Request) {
+	h.cancelReservaJugador(w, r, false)
+}
+
+func (h *Handler) cancelReservaJugador(w http.ResponseWriter, r *http.Request, aviso bool) {
 	user, ok := apphttp.AuthUserFromContext(r.Context())
 	if !ok {
 		apphttp.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Autenticación requerida")
@@ -338,7 +370,7 @@ func (h *Handler) handleCancelReservaJugador(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	res, err := h.service.CancelReservaJugador(r.Context(), user.UserID, reservaID, req)
+	res, err := h.service.cancelReservaJugador(r.Context(), user.UserID, reservaID, req, aviso)
 	if err != nil {
 		h.writeServiceError(w, r, "jugador_cancel_reserva_error", err)
 		return

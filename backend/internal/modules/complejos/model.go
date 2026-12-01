@@ -145,6 +145,10 @@ type ChecklistPublicacion struct {
 
 // ComplejoPerfil representa el perfil completo del complejo del dueño con coordenadas y checklist RN-03.
 type ComplejoPerfil struct {
+	ModalidadPago           string `json:"modalidad_pago"`
+	MargenAnticipacionMin   int    `json:"margen_anticipacion_min"`
+	ExigirAdelantoSi4Faltas bool   `json:"exigir_adelanto_si_4_faltas"`
+
 	ID                   uuid.UUID            `json:"id"`
 	DuenoID              uuid.UUID            `json:"dueno_id"`
 	PlanActualID         *uuid.UUID           `json:"plan_actual_id"`
@@ -176,6 +180,10 @@ type ComplejoPerfil struct {
 
 // UpdateComplejoRequest define los campos editables por el dueño en PATCH /api/v1/dueno/complejo.
 type UpdateComplejoRequest struct {
+	ModalidadPago           *string `json:"modalidad_pago"`
+	MargenAnticipacionMin   *int    `json:"margen_anticipacion_min"`
+	ExigirAdelantoSi4Faltas *bool   `json:"exigir_adelanto_si_4_faltas"`
+
 	Nombre              *string   `json:"nombre"`
 	Descripcion         *string   `json:"descripcion"`
 	TelefonoContacto    *string   `json:"telefono_contacto"`
@@ -198,6 +206,10 @@ type UpdateComplejoRequest struct {
 
 // UpdateComplejoParams contiene los valores validados listos para persistir en complejos.
 type UpdateComplejoParams struct {
+	ModalidadPago           *string
+	MargenAnticipacionMin   *int
+	ExigirAdelantoSi4Faltas *bool
+
 	ComplejoID          uuid.UUID
 	Nombre              string
 	Descripcion         *string

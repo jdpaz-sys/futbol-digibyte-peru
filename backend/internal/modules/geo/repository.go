@@ -49,14 +49,14 @@ func (r *Repository) ExplorePublicComplejos(ctx context.Context, q ExploreComple
 	args := make([]any, 0, 8)
 
 	distExpr := "NULL::float8"
-	orderBy := "ORDER BY LOWER(c.nombre) ASC, c.id ASC"
+	sortBy := "LOWER(c.nombre), c.id"
 
 	if q.UseGPS {
 		args = append(args, q.Lng, q.Lat, q.RadioMetros)
 		pointGeog := "ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography"
 		whereParts = append(whereParts, fmt.Sprintf("ST_DWithin(c.ubicacion, %s, $3)", pointGeog))
 		distExpr = fmt.Sprintf("ROUND(ST_Distance(c.ubicacion, %s)::numeric, 2)::float8", pointGeog)
-		orderBy = fmt.Sprintf("ORDER BY ST_Distance(c.ubicacion, %s) ASC, LOWER(c.nombre) ASC, c.id ASC", pointGeog)
+		sortBy = fmt.Sprintf("ST_Distance(c.ubicacion, %s), LOWER(c.nombre), c.id", pointGeog)
 	}
 
 	if q.Departamento != "" {
@@ -75,7 +75,7 @@ func (r *Repository) ExplorePublicComplejos(ctx context.Context, q ExploreComple
 		args = append(args, q.QueryLike)
 		idx := len(args)
 		whereParts = append(whereParts, fmt.Sprintf(
-			`(c.nombre ILIKE $%d ESCAPE '\' OR COALESCE(c.direccion_escrita, '') ILIKE $%d ESCAPE '\' OR COALESCE(c.referencias, '') ILIKE $%d ESCAPE '\')`,
+			`(LOWER(c.nombre) LIKE LOWER($%d) ESCAPE '\' OR LOWER(COALESCE(c.direccion_escrita, '')) LIKE LOWER($%d) ESCAPE '\' OR LOWER(COALESCE(c.referencias, '')) LIKE LOWER($%d) ESCAPE '\')`,
 			idx, idx, idx,
 		))
 	}
@@ -89,20 +89,27 @@ func (r *Repository) ExplorePublicComplejos(ctx context.Context, q ExploreComple
 
 	whereSQL := strings.Join(whereParts, " AND ")
 
-	countSQL := fmt.Sprintf("SELECT COUNT(*) FROM complejos c WHERE %s", whereSQL)
 	var total int
-	if err := r.pool.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("error contando complejos públicos: %w", err)
+	if !q.CursorMode {
+		countSQL := fmt.Sprintf("SELECT COUNT(*) FROM complejos c WHERE %s", whereSQL)
+		if err := r.pool.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
+			return nil, 0, fmt.Errorf("error contando complejos públicos: %w", err)
+		}
+		if total == 0 {
+			return []PublicComplejoItem{}, 0, nil
+		}
 	}
-	if total == 0 {
-		return []PublicComplejoItem{}, 0, nil
+	if q.After != nil {
+		args = append(args, *q.After)
+		whereSQL += fmt.Sprintf(" AND (%s) > (SELECT %s FROM complejos c WHERE %s AND c.id = $%d)",
+			sortBy, sortBy, whereSQL, len(args))
 	}
-
-	queryArgs := make([]any, 0, len(args)+2)
-	queryArgs = append(queryArgs, args...)
-	queryArgs = append(queryArgs, q.Limit, q.Offset)
-	limitPos := len(args) + 1
-	offsetPos := len(args) + 2
+	args = append(args, q.Limit)
+	pagination := fmt.Sprintf("LIMIT $%d", len(args))
+	if !q.CursorMode {
+		args = append(args, q.Offset)
+		pagination += fmt.Sprintf(" OFFSET $%d", len(args))
+	}
 
 	selectSQL := fmt.Sprintf(`
 		SELECT
@@ -144,12 +151,12 @@ func (r *Repository) ExplorePublicComplejos(ctx context.Context, q ExploreComple
 			c.servicios
 		FROM complejos c
 		WHERE %s
-		%s
-		LIMIT $%d OFFSET $%d`,
-		distExpr, whereSQL, orderBy, limitPos, offsetPos,
+		ORDER BY %s
+		%s`,
+		distExpr, whereSQL, sortBy, pagination,
 	)
 
-	rows, err := r.pool.Query(ctx, selectSQL, queryArgs...)
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error consultando complejos públicos: %w", err)
 	}
@@ -309,7 +316,7 @@ func (r *Repository) GetComplejoPublicCatalog(ctx context.Context, complejoID uu
 	batch.Queue(`
 		SELECT DISTINCT tipo
 		FROM metodos_pago_complejo
-		WHERE complejo_id = $1 AND activo = true
+		WHERE complejo_id = $1 AND activo = true AND tipo IN ('YAPE', 'PLIN', 'TRANSFERENCIA')
 		ORDER BY tipo ASC`, complejoID)
 
 	br := r.pool.SendBatch(ctx, batch)

@@ -801,7 +801,7 @@ func TestCalculateReprogramPricingDayToNightAndOverpaymentRefund(t *testing.T) {
 	}
 	horario := &HorarioAtencion{DiaSemana: 4, MinutoApertura: 480, MinutoCierre: 1380} // Jueves 2026-11-26
 	tarifas := []TarifaFranja{
-		{ID: uuid.New(), DiaSemana: 4, MinutoInicio: 480, MinutoFin: 1080, PrecioHora: 60.00, EsHoraMuerta: true},  // Día S/ 60
+		{ID: uuid.New(), DiaSemana: 4, MinutoInicio: 480, MinutoFin: 1080, PrecioHora: 60.00, EsHoraMuerta: true},   // Día S/ 60
 		{ID: uuid.New(), DiaSemana: 4, MinutoInicio: 1080, MinutoFin: 1380, PrecioHora: 90.00, EsHoraMuerta: false}, // Noche S/ 90
 	}
 
@@ -851,6 +851,7 @@ func TestCalculateReprogramPricingDayToNightAndOverpaymentRefund(t *testing.T) {
 		TipoDescuento:        TipoPorcentaje,
 		ValorDescuento:       10,
 		AcumulableHoraMuerta: false,
+		Activo:               true,
 	}
 	if _, err := CalculateReprogramPricing(
 		complejo,

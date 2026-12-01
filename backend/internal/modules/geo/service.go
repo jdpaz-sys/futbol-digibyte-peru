@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -311,6 +312,20 @@ func (s *Service) ExploreComplejos(ctx context.Context, filter ExploreComplejosF
 		}
 	}
 
+	cursorMode := filter.Cursor != ""
+	var after *uuid.UUID
+	if cursorMode && filter.Offset != 0 {
+		fields["offset"] = "Usa cursor u offset"
+	}
+	if cursorMode && filter.Cursor != "inicio" {
+		id, err := uuid.Parse(filter.Cursor)
+		if err != nil || id == uuid.Nil {
+			fields["cursor"] = "Usa inicio o el siguiente_cursor devuelto"
+		} else {
+			after = &id
+		}
+	}
+
 	if len(fields) > 0 {
 		return PublicComplejosListResponse{}, &ValidationError{
 			Message: "Parámetros de búsqueda inválidos",
@@ -319,6 +334,8 @@ func (s *Service) ExploreComplejos(ctx context.Context, filter ExploreComplejosF
 	}
 
 	repoQuery := ExploreComplejosQuery{
+		CursorMode:   cursorMode,
+		After:        after,
 		UseGPS:       useGPS,
 		Lat:          latVal,
 		Lng:          lngVal,
@@ -330,6 +347,10 @@ func (s *Service) ExploreComplejos(ctx context.Context, filter ExploreComplejosF
 		Modalidad:    modalidad,
 		Limit:        limit,
 		Offset:       filter.Offset,
+	}
+
+	if cursorMode {
+		repoQuery.Limit++
 	}
 
 	items, total, err := s.repo.ExplorePublicComplejos(ctx, repoQuery)
@@ -347,6 +368,12 @@ func (s *Service) ExploreComplejos(ctx context.Context, filter ExploreComplejosF
 		Offset:       filter.Offset,
 		ModoBusqueda: ModoBusquedaZona,
 	}
+	if cursorMode && len(items) > limit {
+		next := items[limit-1].ID
+		resp.Items = items[:limit]
+		resp.SiguienteCursor = &next
+	}
+
 	if useGPS {
 		resp.ModoBusqueda = ModoBusquedaGPS
 		rCopy := radioKm

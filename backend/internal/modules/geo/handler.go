@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 
 	apphttp "github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/http"
 )
@@ -166,6 +167,7 @@ func (h *Handler) handleExploreComplejos(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	filter.Cursor = strings.TrimSpace(q.Get("cursor"))
 	filter.Departamento = q.Get("departamento")
 	filter.Provincia = q.Get("provincia")
 	filter.Distrito = q.Get("distrito")
@@ -175,6 +177,17 @@ func (h *Handler) handleExploreComplejos(w http.ResponseWriter, r *http.Request)
 	res, err := h.service.ExploreComplejos(r.Context(), filter)
 	if err != nil {
 		h.writeServiceError(w, r, "public_explore_complejos_error", err)
+		return
+	}
+
+	if filter.Cursor != "" {
+		apphttp.WriteJSON(w, http.StatusOK, struct {
+			Items           []PublicComplejoItem `json:"items"`
+			Limit           int                  `json:"limit"`
+			SiguienteCursor *uuid.UUID           `json:"siguiente_cursor,omitempty"`
+			ModoBusqueda    string               `json:"modo_busqueda"`
+			RadioKm         *float64             `json:"radio_km,omitempty"`
+		}{res.Items, res.Limit, res.SiguienteCursor, res.ModoBusqueda, res.RadioKm})
 		return
 	}
 

@@ -28,18 +28,18 @@ import (
 )
 
 type stubMaintenanceStore struct {
-	mu                     sync.Mutex
-	expiredDone            bool
-	expiringDone           bool
-	remindersDone          bool
-	expiredBatch           []ExpiredSubscriptionResult
-	expiringBatch          []PushMessage
-	remindersBatch         []PushMessage
-	expireCalls            int
-	expiringCalls          int
-	remindersCalls         int
-	lastExpiringWithin     time.Duration
-	lastRemindersWithin    time.Duration
+	mu                  sync.Mutex
+	expiredDone         bool
+	expiringDone        bool
+	remindersDone       bool
+	expiredBatch        []ExpiredSubscriptionResult
+	expiringBatch       []PushMessage
+	remindersBatch      []PushMessage
+	expireCalls         int
+	expiringCalls       int
+	remindersCalls      int
+	lastExpiringWithin  time.Duration
+	lastRemindersWithin time.Duration
 }
 
 func (s *stubMaintenanceStore) ExpireOverdueSubscriptions(_ context.Context, _ int) ([]ExpiredSubscriptionResult, error) {
@@ -259,6 +259,12 @@ func generateTestSubscriberKeys(t *testing.T) (p256dhB64, authB64 string) {
 	return base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()), base64.RawURLEncoding.EncodeToString(auth)
 }
 
+type pushTestTransport func(*http.Request) (*http.Response, error)
+
+func (transport pushTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return transport(r)
+}
+
 func TestWebPushDispatcherAndPublicPushConfigEndpoint(t *testing.T) {
 	silentLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -301,7 +307,8 @@ func TestWebPushDispatcherAndPublicPushConfigEndpoint(t *testing.T) {
 		var reqCount atomic.Int32
 		var authCheckErr atomic.Value
 
-		pushServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		transport := pushTestTransport(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
 			reqCount.Add(1)
 			if r.Header.Get("Content-Encoding") != "aes128gcm" {
 				authCheckErr.Store("Content-Encoding debía ser aes128gcm")
@@ -328,11 +335,11 @@ func TestWebPushDispatcherAndPublicPushConfigEndpoint(t *testing.T) {
 
 			if strings.HasSuffix(r.URL.Path, "/gone") {
 				w.WriteHeader(http.StatusGone)
-				return
+				return w.Result(), nil
 			}
 			w.WriteHeader(http.StatusCreated)
-		}))
-		defer pushServer.Close()
+			return w.Result(), nil
+		})
 
 		userID := uuid.New()
 		subOKID := uuid.New()
@@ -340,8 +347,8 @@ func TestWebPushDispatcherAndPublicPushConfigEndpoint(t *testing.T) {
 		store := &memoryPushStore{
 			subsByUser: map[uuid.UUID][]PushSubscriptionRecord{
 				userID: {
-					{ID: subOKID, Endpoint: pushServer.URL + "/ok", P256dh: p256dhOK, Auth: authOK},
-					{ID: subGoneID, Endpoint: pushServer.URL + "/gone", P256dh: p256dhGone, Auth: authGone},
+					{ID: subOKID, Endpoint: "https://fcm.googleapis.com/ok", P256dh: p256dhOK, Auth: authOK},
+					{ID: subGoneID, Endpoint: "https://fcm.googleapis.com/gone", P256dh: p256dhGone, Auth: authGone},
 				},
 			},
 			deactivated: make(map[uuid.UUID]bool),
@@ -353,7 +360,7 @@ func TestWebPushDispatcherAndPublicPushConfigEndpoint(t *testing.T) {
 			VAPIDPublicKey: pubB64,
 			VAPIDPrivate:   privB64,
 			VAPIDSubject:   "mailto:soporte@digibyte.pe",
-			HTTPClient:     pushServer.Client(),
+			HTTPClient:     &http.Client{Transport: transport},
 		}, store, silentLogger)
 
 		if !dispatcher.Enabled() || dispatcher.VAPIDPublicKey() != pubB64 {

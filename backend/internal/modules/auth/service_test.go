@@ -195,6 +195,7 @@ func (m *memoryRepo) CreateJugador(_ context.Context, email, passwordHash, nombr
 		NombreCompleto: nombreCompleto,
 		Telefono:       &tel,
 		Activo:         true,
+		SessionVersion: 1,
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
@@ -245,12 +246,13 @@ func (m *memoryRepo) UpdateProfile(_ context.Context, id uuid.UUID, nombreComple
 	return u, nil
 }
 
-func (m *memoryRepo) UpdatePasswordHash(_ context.Context, id uuid.UUID, passwordHash string) error {
+func (m *memoryRepo) UpdatePasswordHash(_ context.Context, id uuid.UUID, passwordHash string, version int) error {
 	u, ok := m.usersByID[id]
-	if !ok {
+	if !ok || u.SessionVersion != version || !u.Activo {
 		return ErrUserNotFound
 	}
 	u.PasswordHash = passwordHash
+	u.SessionVersion++
 	u.UpdatedAt = time.Now().UTC()
 	m.usersByID[id] = u
 	m.usersByEmail[u.Email] = u
@@ -258,39 +260,57 @@ func (m *memoryRepo) UpdatePasswordHash(_ context.Context, id uuid.UUID, passwor
 }
 
 type memorySessionStore struct {
-	tokens map[string]uuid.UUID
+	tokens  map[string]refreshSession
+	spent   map[string]bool
+	revoked map[uuid.UUID]bool
 }
 
 func newMemorySessionStore() *memorySessionStore {
-	return &memorySessionStore{tokens: make(map[string]uuid.UUID)}
+	return &memorySessionStore{tokens: make(map[string]refreshSession), spent: make(map[string]bool), revoked: make(map[uuid.UUID]bool)}
 }
 
-func (s *memorySessionStore) SaveRefreshToken(_ context.Context, tokenHash string, userID uuid.UUID, _ time.Duration) error {
-	s.tokens[tokenHash] = userID
+func (s *memorySessionStore) SaveRefreshToken(_ context.Context, hash string, session refreshSession, _ time.Duration) error {
+	s.tokens[hash] = session
 	return nil
 }
 
-func (s *memorySessionStore) ConsumeRefreshToken(_ context.Context, tokenHash string) (uuid.UUID, error) {
-	uid, ok := s.tokens[tokenHash]
-	if !ok {
-		return uuid.Nil, ErrInvalidToken
+func (s *memorySessionStore) RotateRefreshToken(_ context.Context, oldHash, newHash string) (refreshSession, error) {
+	session, ok := s.tokens[oldHash]
+	if !ok || s.revoked[session.FamilyID] {
+		return refreshSession{}, ErrInvalidToken
 	}
-	delete(s.tokens, tokenHash)
-	return uid, nil
+	if s.spent[oldHash] {
+		s.revoked[session.FamilyID] = true
+		return refreshSession{}, ErrInvalidToken
+	}
+	s.spent[oldHash] = true
+	s.tokens[newHash] = session
+	return session, nil
 }
 
-func (s *memorySessionStore) DeleteRefreshToken(_ context.Context, tokenHash string) error {
-	delete(s.tokens, tokenHash)
+func (s *memorySessionStore) DeleteRefreshToken(_ context.Context, hash string) error {
+	if session, ok := s.tokens[hash]; ok {
+		s.revoked[session.FamilyID] = true
+	}
 	return nil
 }
 
-func (s *memorySessionStore) RevokeAllUserRefreshTokens(_ context.Context, userID uuid.UUID) error {
-	for h, uid := range s.tokens {
-		if uid == userID {
-			delete(s.tokens, h)
+func (s *memorySessionStore) RevokeAllUserRefreshTokens(_ context.Context, userID uuid.UUID, version int, _ time.Duration) error {
+	for _, session := range s.tokens {
+		if session.UserID == userID && session.Version <= version {
+			s.revoked[session.FamilyID] = true
 		}
 	}
 	return nil
+}
+
+func (s *memorySessionStore) ValidateFamily(_ context.Context, userID, familyID uuid.UUID, version int) error {
+	for _, session := range s.tokens {
+		if session.UserID == userID && session.FamilyID == familyID && session.Version == version && !s.revoked[familyID] {
+			return nil
+		}
+	}
+	return ErrInvalidToken
 }
 
 func TestAuthServiceFlowAndRefreshRotation(t *testing.T) {
@@ -460,7 +480,15 @@ func TestUpdateProfileAndChangePassword(t *testing.T) {
 		t.Fatalf("change-password válido esperaba 200 con sesiones_revocadas=true, obtuvo %d: %s", recChange.Code, recChange.Body.String())
 	}
 
-	// Todos los refresh tokens emitidos antes del cambio fueron revocados
+	revoked := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	revoked.Header.Set("Authorization", "Bearer "+login2.AccessToken)
+	recRevoked := httptest.NewRecorder()
+	router.ServeHTTP(recRevoked, revoked)
+	if recRevoked.Code != http.StatusUnauthorized {
+		t.Fatalf("access token previo a cambio de contraseña siguió activo: %d", recRevoked.Code)
+	}
+
+	// Los refresh tokens emitidos antes del cambio fueron revocados
 	if _, err := svc.Refresh(ctx, RefreshRequest{RefreshToken: login1.RefreshToken}); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("refresh token #1 debía estar revocado, obtuvo %v", err)
 	}
@@ -474,5 +502,49 @@ func TestUpdateProfileAndChangePassword(t *testing.T) {
 	}
 	if _, err := svc.Login(ctx, LoginRequest{Email: created.Email, Password: "NuevaClaveSegura2026!"}); err != nil {
 		t.Fatalf("login con nueva contraseña falló: %v", err)
+	}
+}
+
+func TestRefreshCookieDevYProd(t *testing.T) {
+	for _, production := range []bool{false, true} {
+		repo, sessions := newMemoryRepo(), newMemorySessionStore()
+		svc := NewService(repo, sessions, "secreto-de-pruebas-unitario-con-mas-de-32-chars", time.Minute, time.Hour)
+		_, err := svc.Register(context.Background(), RegisterRequest{
+			Email: "cookie@example.test", Password: "ClaveSegura2026!", NombreCompleto: "Usuario Cookie", Telefono: "987654321",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler := NewHandler(svc, nil, nil).WithHTTPConfig(production, 1)
+		mux := apphttp.NewRouter(apphttp.RouterConfig{MountV1: handler.RegisterRoutes})
+		post := func(path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/"+path, strings.NewReader(body))
+			if cookie != nil {
+				r.AddCookie(cookie)
+			}
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			return w
+		}
+		login := post("login", `{"email":"cookie@example.test","password":"ClaveSegura2026!"}`, nil)
+		cookies := login.Result().Cookies()
+		if login.Code != 200 || len(cookies) != 1 || strings.Contains(login.Body.String(), "refresh_token") {
+			t.Fatalf("login dev=%v: %d, %d cookies", !production, login.Code, len(cookies))
+		}
+		first := cookies[0]
+		if first.Name != "refresh_token" || first.Path != "/api/v1/auth" || first.Secure != production ||
+			!first.HttpOnly || first.SameSite != http.SameSiteLaxMode || first.MaxAge <= 0 {
+			t.Fatalf("atributos inesperados de refresh cookie en producción=%v", production)
+		}
+		refresh := post("refresh", "", first)
+		rotated := refresh.Result().Cookies()
+		if refresh.Code != 200 || len(rotated) != 1 || rotated[0].Value == first.Value {
+			t.Fatalf("rotación falló: %d, %d cookies", refresh.Code, len(rotated))
+		}
+		logout := post("logout", "", rotated[0])
+		cleared := logout.Result().Cookies()
+		if logout.Code != 200 || len(cleared) != 1 || cleared[0].MaxAge >= 0 || cleared[0].Secure != production {
+			t.Fatalf("logout no limpió la cookie en producción=%v", production)
+		}
 	}
 }

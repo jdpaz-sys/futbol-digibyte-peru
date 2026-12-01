@@ -59,7 +59,11 @@ func openPase2APostgres(t *testing.T) (context.Context, *pgxpool.Pool) {
 		t.Fatal("no se pudo crear el pool de integración")
 	}
 	t.Cleanup(pool.Close)
-	for _, file := range []string{"000001_init.up.sql", "000002_srs_v02.up.sql", "000002_srs_v02.up.sql", "000003_cero_reembolsos.up.sql"} {
+	for _, file := range []string{
+		"000001_init.up.sql",
+		"000002_srs_v02.up.sql", "000002_srs_v02.up.sql",
+		"000003_cero_reembolsos.up.sql", "000003_cero_reembolsos.up.sql",
+	} {
 		sql, err := os.ReadFile(filepath.Join("..", "..", "..", "migrations", file))
 		if err != nil {
 			t.Fatal(err)
@@ -205,11 +209,14 @@ func TestPase2APostgresReservaYRecepcion(t *testing.T) {
 	if _, err := repo.RegisterComprobanteTx(ctx, comp); err != nil {
 		t.Fatal(err)
 	}
-	exec(`UPDATE comprobantes_pago SET monto_declarado = 99.99 WHERE id = $1`, comp.ComprobanteID)
+	// Ambos montos deben coincidir entre sí, aunque difieran del adelanto de la reserva.
+	const updateComprobanteMonto = `UPDATE comprobantes_pago
+		SET monto_declarado = $2::numeric, monto_conciliado = $2::numeric WHERE id = $1`
+	exec(updateComprobanteMonto, comp.ComprobanteID, 99.99)
 	if _, err := repo.AprobarComprobanteTx(ctx, venue, hold.Reserva.ID, owner, uuid.NewString()); !errors.Is(err, ErrMontoNoConciliado) {
 		t.Fatalf("aprobar con monto adulterado: %v", err)
 	}
-	exec(`UPDATE comprobantes_pago SET monto_declarado = 100 WHERE id = $1`, comp.ComprobanteID)
+	exec(updateComprobanteMonto, comp.ComprobanteID, 100.0)
 	if _, err := repo.AprobarComprobanteTx(ctx, venue, hold.Reserva.ID, owner, uuid.NewString()); err != nil {
 		t.Fatal(err)
 	}

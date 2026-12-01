@@ -21,6 +21,7 @@ import (
 
 	apphttp "github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/http"
 	"github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/modules/auth"
+	"github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/modules/reportes"
 )
 
 func openPase2APostgres(t *testing.T) (context.Context, *pgxpool.Pool) {
@@ -271,4 +272,62 @@ func TestPase2APostgresReservaYRecepcion(t *testing.T) {
 	if counts[201] != 2 || counts[422] != 1 {
 		t.Fatalf("altas concurrentes: %v", counts)
 	}
+	staffID := id(`SELECT usuario_id FROM recepcionistas_complejo WHERE complejo_id = $1 ORDER BY usuario_id LIMIT 1`, venue)
+	staffRouter := apphttp.NewRouter(apphttp.RouterConfig{
+		TokenParser: func(string) (apphttp.AuthUser, error) {
+			return apphttp.AuthUser{UserID: staffID, Rol: apphttp.RoleRecepcionista, ComplejoID: &venue}, nil
+		},
+		MountRecepcionista: NewHandler(NewService(repo, nil, nil), nil, nil).RegisterRecepcionistaRoutes,
+	})
+	mark := func(booking uuid.UUID) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/recepcionista/reservas/"+booking.String()+"/no-show", nil).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer staff")
+		w := httptest.NewRecorder()
+		staffRouter.ServeHTTP(w, req)
+		return w.Code
+	}
+	if status := mark(closedBooking(50*time.Hour, false)); status != 422 {
+		t.Fatalf("no-show fuera de ventana por recepción: %d", status)
+	}
+	booking := closedBooking(8*time.Hour, false)
+	if status := mark(booking); status != 200 {
+		t.Fatalf("no-show por recepción: %d", status)
+	}
+	if status := mark(booking); status != 409 {
+		t.Fatalf("no-show repetido por recepción: %d", status)
+	}
+	var actorRole string
+	if err := pool.QueryRow(ctx, `SELECT actor_rol FROM reserva_auditoria
+		WHERE reserva_id = $1 AND estado_nuevo = 'NO_SHOW' AND actor_id = $2`, booking, staffID).
+		Scan(&actorRole); err != nil || actorRole != "RECEPCIONISTA" {
+		t.Fatalf("actor de auditoría: %q, %v", actorRole, err)
+	}
+
+	for i, state := range []string{"CONFIRMADA", "NO_SHOW", "COMPLETADA", "CANCELADA"} {
+		slot := day.Add(time.Duration(i+1) * time.Hour)
+		exec(`INSERT INTO reservas (complejo_id, cancha_id, origen, cliente_externo_nombre, estado, rango_horario,
+			precio_base, monto_total, monto_adelanto, saldo_pendiente)
+			VALUES ($1,$2,'EXTERNA','Cliente prueba',$3,tstzrange($4,$5,'[)'),100,100,25,75)`,
+			venue, court, state, slot, slot.Add(time.Hour))
+	}
+	exec(`INSERT INTO reservas (complejo_id, cancha_id, origen, motivo_bloqueo, estado, rango_horario,
+		precio_base, monto_total, monto_adelanto, saldo_pendiente)
+		VALUES ($1,$2,'BLOQUEO_MANTENIMIENTO','Prueba','CONFIRMADA',tstzrange($3,$4,'[)'),100,100,25,75)`,
+		venue, court, day.Add(7*time.Hour), day.Add(8*time.Hour))
+	web := id(`INSERT INTO reservas (complejo_id, cancha_id, jugador_id, origen, estado, rango_horario,
+		terminos_aceptados_at, precio_base, monto_total, monto_adelanto, saldo_pendiente, saldo_pagado_at)
+		VALUES ($1,$2,$3,'APP','COMPLETADA',tstzrange($4,$5,'[)'),NOW(),100,100,40,60,NOW()) RETURNING id`,
+		venue, court, player, day.Add(9*time.Hour), day.Add(10*time.Hour))
+	exec(`INSERT INTO comprobantes_pago (reserva_id, complejo_id, metodo_pago_id, estado_revision, monto_declarado, monto_conciliado)
+		VALUES ($1,$2,$3,'APROBADO',40,40), ($1,$2,$3,'PENDIENTE',20,20)`, web, venue, method)
+
+	finance, err := reportes.NewRepository(pool).GetPeriodoAggregates(ctx, venue, day, day.AddDate(0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := finance.Finanzas; got.IngresosConfirmadosTotal != 250 || got.AdelantosCobrados != 115 ||
+		got.SaldosCobrados != 135 || got.SaldosPendientesPorCobrar != 75 {
+		t.Fatalf("finanzas conciliadas inesperadas: %+v", got)
+	}
+
 }

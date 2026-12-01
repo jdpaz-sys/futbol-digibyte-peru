@@ -45,6 +45,7 @@ type User struct {
 
 // UserProfile representa el perfil público limpio del usuario (nunca incluye password_hash).
 type UserProfile struct {
+	ComplejoNombre    string     `json:"complejo_nombre,omitempty"`
 	ID                uuid.UUID  `json:"id"`
 	Rol               string     `json:"rol"`
 	Email             string     `json:"email"`

@@ -141,6 +141,10 @@ func (h *Handler) handleUnpublishComplejo(w http.ResponseWriter, r *http.Request
 
 // ---------- Canchas ----------
 
+func (h *Handler) RegisterRecepcionistaRoutes(r chi.Router) {
+	r.Get("/canchas", h.handleListCanchas)
+}
+
 func (h *Handler) handleListCanchas(w http.ResponseWriter, r *http.Request) {
 	complejoID, ok := extractTenantID(w, r)
 	if !ok {
@@ -158,6 +162,21 @@ func (h *Handler) handleListCanchas(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if actor, ok := apphttp.AuthUserFromContext(r.Context()); ok && actor.Rol == apphttp.RoleRecepcionista {
+		type canchaOperativa struct {
+			ID         uuid.UUID `json:"id"`
+			Nombre     string    `json:"nombre"`
+			Modalidad  string    `json:"modalidad"`
+			Superficie string    `json:"superficie"`
+			Activa     bool      `json:"activa"`
+		}
+		items := make([]canchaOperativa, 0, len(canchas))
+		for _, c := range canchas {
+			items = append(items, canchaOperativa{c.ID, c.Nombre, c.Modalidad, c.Superficie, c.Activa})
+		}
+		apphttp.WriteJSON(w, http.StatusOK, items)
+		return
+	}
 	apphttp.WriteJSON(w, http.StatusOK, canchas)
 }
 

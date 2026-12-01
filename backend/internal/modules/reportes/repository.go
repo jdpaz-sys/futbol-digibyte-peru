@@ -42,15 +42,25 @@ func (r *PostgresRepository) GetPeriodoAggregates(ctx context.Context, complejoI
 			COALESCE(SUM(s.saldo), 0)::float8,
 			COALESCE(SUM(r.saldo_pendiente) FILTER (
 				WHERE r.estado = 'CONFIRMADA' AND r.origen <> 'BLOQUEO_MANTENIMIENTO'), 0)::float8,
-			COUNT(*) FILTER (WHERE r.reembolso_pendiente)::int
+			COUNT(*) FILTER (WHERE r.reembolso_pendiente AND r.origen <> 'BLOQUEO_MANTENIMIENTO')::int
 		FROM reservas r
 		CROSS JOIN LATERAL (
-			SELECT COALESCE(SUM(c.monto_conciliado), 0) AS adelanto FROM comprobantes_pago c
-			WHERE c.reserva_id = r.id AND c.estado_revision = 'APROBADO'
+			SELECT CASE
+				WHEN r.origen = 'EXTERNA' THEN CASE WHEN r.estado IN ('CONFIRMADA', 'NO_SHOW', 'COMPLETADA')
+					THEN r.monto_adelanto ELSE 0 END
+				WHEN r.origen = 'APP' THEN COALESCE((
+					SELECT SUM(c.monto_conciliado) FROM comprobantes_pago c
+					WHERE c.reserva_id = r.id AND c.estado_revision = 'APROBADO'
+				), 0)
+				ELSE 0
+			END AS adelanto
 		) p
 		CROSS JOIN LATERAL (
-			SELECT CASE WHEN r.estado = 'COMPLETADA' AND r.saldo_pagado_at IS NOT NULL
-			    THEN r.saldo_pendiente ELSE 0 END AS saldo
+			SELECT CASE
+				WHEN r.estado = 'COMPLETADA' AND r.origen = 'EXTERNA' THEN r.monto_total - p.adelanto
+				WHEN r.estado = 'COMPLETADA' AND r.origen = 'APP' AND r.saldo_pagado_at IS NOT NULL THEN r.saldo_pendiente
+				ELSE 0
+			END AS saldo
 		) s
 		WHERE r.complejo_id = $1
 		  AND lower(r.rango_horario) >= $2::timestamptz

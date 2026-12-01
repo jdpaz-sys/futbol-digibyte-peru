@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -546,5 +547,66 @@ func TestRefreshCookieDevYProd(t *testing.T) {
 		if logout.Code != 200 || len(cleared) != 1 || cleared[0].MaxAge >= 0 || cleared[0].Secure != production {
 			t.Fatalf("logout no limpió la cookie en producción=%v", production)
 		}
+	}
+}
+
+type recepcionistaTestRepo struct {
+	*memoryRepo
+	venue uuid.UUID
+}
+
+func (r recepcionistaTestRepo) FindComplejoByRecepcionista(context.Context, uuid.UUID) (*uuid.UUID, string, error) {
+	return &r.venue, "Recinto de prueba", nil
+}
+
+func TestRecepcionistaPerfilMinimoYCambioDeClave(t *testing.T) {
+	ctx := context.Background()
+	repo := recepcionistaTestRepo{newMemoryRepo(), uuid.New()}
+	svc := NewService(repo, newMemorySessionStore(), "secreto de pruebas con más de 32 caracteres", time.Minute, time.Hour)
+	const password = "ClaveInicial2026!"
+	hash, err := HashPassword(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := repo.CreateJugador(ctx, "staff@example.test", hash, "Usuario Recepción", "987654321")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Rol = apphttp.RoleRecepcionista
+	repo.usersByEmail[u.Email], repo.usersByID[u.ID] = u, u
+	session, err := svc.Login(ctx, LoginRequest{Email: u.Email, Password: password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := apphttp.NewRouter(apphttp.RouterConfig{MountV1: NewHandler(svc, nil, nil).RegisterRoutes})
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/v1/auth/"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+session.AccessToken)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+	w := call("GET", "me", "")
+	var envelope struct{ Data struct{ User map[string]any } }
+	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil || w.Code != 200 {
+		t.Fatalf("GET perfil = %d: %s", w.Code, w.Body)
+	}
+	profile := envelope.Data.User
+	for _, key := range []string{"id", "rol", "email", "nombre_completo", "telefono", "activo", "complejo_id", "complejo_nombre", "email_verificado_at", "ultimo_login_at", "created_at"} {
+		if _, ok := profile[key]; !ok {
+			t.Errorf("falta %s", key)
+		}
+	}
+	if len(profile) != 11 || profile["complejo_id"] != repo.venue.String() || profile["complejo_nombre"] != "Recinto de prueba" {
+		t.Fatalf("perfil inesperado: %v", profile)
+	}
+	if w := call("PATCH", "me", `{"nombre_completo":"Otro Nombre"}`); w.Code != 403 {
+		t.Fatalf("PATCH = %d", w.Code)
+	}
+	if w := call("POST", "change-password", `{"password_actual":"ClaveInicial2026!","password_nueva":"ClaveNueva2026!"}`); w.Code != 200 {
+		t.Fatalf("cambio de clave = %d: %s", w.Code, w.Body)
+	}
+	if w := call("GET", "me", ""); w.Code != 401 {
+		t.Fatalf("token anterior = %d", w.Code)
 	}
 }

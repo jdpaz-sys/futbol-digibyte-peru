@@ -16,7 +16,6 @@ import (
 func (h *Handler) RegisterDuenoRoutes(dueno chi.Router) {
 	h.RegisterRecepcionistaRoutes(dueno)
 	dueno.Get("/reservas/historial", h.handleListHistorial)
-	dueno.Post("/reservas/{reservaID}/no-show", h.handleMarkNoShow)
 	dueno.Post("/reservas/{reservaID}/cancelar", h.handleCancelReservaDueno)
 	dueno.Post("/reservas/{reservaID}/reembolso-resuelto", h.handleMarkReembolsoResuelto)
 	dueno.Post("/reservas/{reservaID}/reprogramar", h.handleReprogramarDueno)
@@ -30,6 +29,7 @@ func (h *Handler) RegisterRecepcionistaRoutes(r chi.Router) {
 	r.Post("/reservas/{reservaID}/aprobar", h.handleAprobarComprobante)
 	r.Post("/reservas/{reservaID}/rechazar", h.handleRechazarComprobante)
 	r.Post("/reservas/{reservaID}/checkin", h.handleCheckinReserva)
+	r.Post("/reservas/{reservaID}/no-show", h.handleMarkNoShow)
 	r.Post("/bloqueos", h.handleCreateBloqueo)
 }
 

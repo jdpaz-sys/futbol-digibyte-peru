@@ -222,6 +222,15 @@ func (s *Service) Me(ctx context.Context, userID uuid.UUID) (UserProfile, error)
 		return UserProfile{}, ErrAccountInactive
 	}
 
+	if user.Rol == apphttp.RoleRecepcionista {
+		id, nombre, err := s.resolveRecepcionistaComplejo(ctx, user.ID)
+		if err != nil {
+			return UserProfile{}, err
+		}
+		profile := toUserProfile(user, id)
+		profile.ComplejoNombre = nombre
+		return profile, nil
+	}
 	complejoID, err := s.resolveComplejoID(ctx, user)
 	if err != nil {
 		return UserProfile{}, err
@@ -508,18 +517,23 @@ func (s *Service) issueSession(ctx context.Context, user User, refreshToken stri
 
 func (s *Service) resolveComplejoID(ctx context.Context, user User) (*uuid.UUID, error) {
 	if user.Rol == apphttp.RoleRecepcionista {
-		repo, ok := s.repo.(interface {
-			FindComplejoByRecepcionista(context.Context, uuid.UUID) (*uuid.UUID, error)
-		})
-		if !ok {
-			return nil, ErrInvalidToken
-		}
-		return repo.FindComplejoByRecepcionista(ctx, user.ID)
+		id, _, err := s.resolveRecepcionistaComplejo(ctx, user.ID)
+		return id, err
 	}
 	if user.Rol != apphttp.RoleDueno {
 		return nil, nil
 	}
 	return s.repo.FindPrimaryComplejoIDByOwner(ctx, user.ID)
+}
+
+func (s *Service) resolveRecepcionistaComplejo(ctx context.Context, id uuid.UUID) (*uuid.UUID, string, error) {
+	repo, ok := s.repo.(interface {
+		FindComplejoByRecepcionista(context.Context, uuid.UUID) (*uuid.UUID, string, error)
+	})
+	if !ok {
+		return nil, "", ErrInvalidToken
+	}
+	return repo.FindComplejoByRecepcionista(ctx, id)
 }
 
 // HashPassword genera un hash Argon2id en formato estándar PHC.

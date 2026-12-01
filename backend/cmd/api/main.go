@@ -159,6 +159,7 @@ func run() error {
 		MountRecepcionista: func(r chi.Router) {
 			r.Use(disponibilidad.InvalidateOnMutation)
 			reservasHandler.RegisterRecepcionistaRoutes(r)
+			complejosHandler.RegisterRecepcionistaRoutes(r)
 		},
 		MountDueno: func(dueno chi.Router) {
 			dueno.Use(disponibilidad.InvalidateOnMutation)

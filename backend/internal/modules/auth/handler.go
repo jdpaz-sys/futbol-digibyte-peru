@@ -84,7 +84,7 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 		ar.With(h.authRateLimit("logout", 20)).
 			Post("/logout", h.Logout)
 
-		ar.With(h.authRateLimit("profile", 30), apphttp.RequireAuth(h.service.ParseAccessToken, h.service.ValidateAccess), apphttp.RequireRole(apphttp.RoleSuperAdmin, apphttp.RoleDueno, apphttp.RoleJugador)).
+		ar.With(h.authRateLimit("profile", 30), apphttp.RequireAuth(h.service.ParseAccessToken, h.service.ValidateAccess), apphttp.RequireRole(apphttp.RoleSuperAdmin, apphttp.RoleDueno, apphttp.RoleJugador, apphttp.RoleRecepcionista)).
 			Get("/me", h.Me)
 
 		ar.With(h.authRateLimit("profile", 30), apphttp.RequireAuth(h.service.ParseAccessToken, h.service.ValidateAccess), apphttp.RequireRole(apphttp.RoleSuperAdmin, apphttp.RoleDueno, apphttp.RoleJugador)).

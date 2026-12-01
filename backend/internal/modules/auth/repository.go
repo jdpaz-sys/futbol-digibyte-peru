@@ -254,11 +254,13 @@ func (r *PostgresRepository) FindPrimaryComplejoIDByOwner(ctx context.Context, d
 	return &complejoID, nil
 }
 
-func (r *PostgresRepository) FindComplejoByRecepcionista(ctx context.Context, id uuid.UUID) (*uuid.UUID, error) {
+func (r *PostgresRepository) FindComplejoByRecepcionista(ctx context.Context, id uuid.UUID) (*uuid.UUID, string, error) {
 	var complejoID uuid.UUID
-	err := r.pool.QueryRow(ctx, `SELECT complejo_id FROM recepcionistas_complejo WHERE usuario_id = $1 AND activo`, id).Scan(&complejoID)
+	var nombre string
+	err := r.pool.QueryRow(ctx, `SELECT c.id, c.nombre FROM recepcionistas_complejo r
+		JOIN complejos c ON c.id = r.complejo_id WHERE r.usuario_id = $1 AND r.activo`, id).Scan(&complejoID, &nombre)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrAccountInactive
+		return nil, "", ErrAccountInactive
 	}
-	return &complejoID, err
+	return &complejoID, nombre, err
 }

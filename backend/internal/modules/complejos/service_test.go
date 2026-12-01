@@ -1431,3 +1431,59 @@ func TestPublicarSinMetodoDigitalSegunModalidad(t *testing.T) {
 		t.Fatalf("checklist con regla de faltas: %+v", checklist)
 	}
 }
+
+func TestRecepcionistaCatalogoOperativo(t *testing.T) {
+	repo := newMemoryRepo()
+	venue := uuid.New()
+	actor := apphttp.AuthUser{UserID: uuid.New(), Rol: apphttp.RoleRecepcionista, ComplejoID: &venue}
+	court, err := repo.CreateCancha(context.Background(), Cancha{
+		ID: uuid.New(), ComplejoID: venue, Nombre: "Cancha activa", Modalidad: "7v7",
+		Superficie: "LOZA", Activa: true, Techada: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := uuid.New()
+	if _, err := repo.CreateCancha(context.Background(), Cancha{
+		ID: uuid.New(), ComplejoID: other, Nombre: "Cancha ajena", Modalidad: "5v5", Activa: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(NewService(repo, nil), nil)
+	mux := apphttp.NewRouter(apphttp.RouterConfig{
+		TokenParser:        func(string) (apphttp.AuthUser, error) { return actor, nil },
+		MountRecepcionista: h.RegisterRecepcionistaRoutes, MountDueno: h.RegisterDuenoRoutes,
+	})
+	for _, tc := range []struct {
+		path, tenant string
+		status       int
+	}{
+		{"/recepcionista/canchas?activa=true", "", 200},
+		{"/recepcionista/canchas", other.String(), 403},
+		{"/dueno/complejo", "", 403},
+		{"/dueno/canchas", "", 403},
+	} {
+		req := httptest.NewRequest("GET", "/api/v1"+tc.path, nil)
+		req.Header.Set("Authorization", "Bearer staff")
+		req.Header.Set("X-Complejo-ID", tc.tenant)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Fatalf("%s = %d: %s", tc.path, w.Code, w.Body)
+		}
+		if tc.status == 200 {
+			var data struct{ Data []map[string]any }
+			if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+				t.Fatal(err)
+			}
+			if len(data.Data) != 1 {
+				t.Fatalf("catálogo inesperado: %v", data.Data)
+			}
+			item := data.Data[0]
+			if len(item) != 5 || item["id"] != court.ID.String() || item["nombre"] != court.Nombre ||
+				item["modalidad"] != "7v7" || item["superficie"] != "LOZA" || item["activa"] != true {
+				t.Fatalf("contrato inesperado: %v", item)
+			}
+		}
+	}
+}

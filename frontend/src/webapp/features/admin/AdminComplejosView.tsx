@@ -50,6 +50,7 @@ import {
   updateAdminSuscripcionEstado,
 } from "@/webapp/api/admin";
 import { useSwrResource } from "@/webapp/api/useSwrResource";
+import { useSubmitLock } from "@/webapp/hooks/useSubmitLock";
 import type {
   ComplejoItem,
   EstadoHistorialSuscripcion,
@@ -119,6 +120,23 @@ const ESTADOS_SUSCRIPCION_OPTIONS: readonly {
 
 const EMAIL_SIMPLE_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@.]+$/;
 const SLUG_FORMAT_REGEX = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+
+function requiresPriceReason(amount: string, plan: Plan | null): boolean {
+  return (
+    plan !== null &&
+    amount.trim() !== "" &&
+    Number.isFinite(Number(amount)) &&
+    Math.round(Number(amount) * 100) !== Math.round(plan.precio * 100)
+  );
+}
+
+function subscriptionFieldErrors(error: ApiClientError): Record<string, string> {
+  const fields = { ...error.details };
+  if (error.status === 400 && !fields.observaciones && fields.motivo) {
+    fields.observaciones = fields.motivo;
+  }
+  return fields;
+}
 
 function formatSoles(amount: number): string {
   const safe = Number.isFinite(amount) ? amount : 0;
@@ -495,6 +513,8 @@ function NewComplejoQueryTrigger({
 }
 
 export function AdminComplejosView() {
+  const acquireCreateSubmit = useSubmitLock();
+  const acquireDetailSubmit = useSubmitLock();
   // Filtros y paginación del listado
   const [estadoFilter, setEstadoFilter] = useState<EstadoFilter>("TODOS");
   const [porVencer7Dias, setPorVencer7Dias] = useState(false);
@@ -748,6 +768,9 @@ export function AdminComplejosView() {
       : selectedRenovarPlan.precio.toFixed(2);
   }, [renovarMontoTouched, renovarMontoCobrado, selectedRenovarPlan]);
 
+  const createReasonRequired = requiresPriceReason(effectiveCreateMonto, selectedCreatePlan);
+  const renovarReasonRequired = requiresPriceReason(effectiveRenovarMonto, selectedRenovarPlan);
+
   // Historial ordenado por fecha más reciente primero
   const sortedHistorial = useMemo<SuscripcionHistorialItem[]>(() => {
     if (!complejoDetail?.historial) {
@@ -930,9 +953,6 @@ export function AdminComplejosView() {
 
   const handleCreateSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (creating) {
-      return;
-    }
 
     const fieldErrs: Record<string, string> = {};
     const cleanNombre = createNombre.trim();
@@ -984,6 +1004,8 @@ export function AdminComplejosView() {
       parsedMonto > 99999999.99
     ) {
       fieldErrs.monto_cobrado = "Ingresa un monto válido mayor o igual a 0.00.";
+    } else if (createReasonRequired && !createObservaciones.trim()) {
+      fieldErrs.observaciones = "Indica el motivo por el que el monto difiere del precio del plan.";
     }
 
     const cleanDuenoNombre = duenoNombre.trim();
@@ -1025,7 +1047,10 @@ export function AdminComplejosView() {
       return;
     }
 
-    createAbortRef.current?.abort();
+    const releaseSubmit = acquireCreateSubmit();
+    if (!releaseSubmit) {
+      return;
+    }
     const controller = new AbortController();
     createAbortRef.current = controller;
 
@@ -1085,7 +1110,7 @@ export function AdminComplejosView() {
         return;
       }
       if (err instanceof ApiClientError) {
-        const mappedErrors: Record<string, string> = { ...err.details };
+        const mappedErrors = subscriptionFieldErrors(err);
         if (err.code === "SLUG_ALREADY_EXISTS") {
           mappedErrors.slug =
             "Este slug ya está en uso por otro complejo. Ingresa uno distinto.";
@@ -1107,6 +1132,7 @@ export function AdminComplejosView() {
       }
       createFormScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
     } finally {
+      releaseSubmit();
       if (!controller.signal.aborted) {
         setCreating(false);
       }
@@ -1115,7 +1141,7 @@ export function AdminComplejosView() {
 
   const handleRenovarSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!selectedComplejoId || renovando) {
+    if (!selectedComplejoId) {
       return;
     }
 
@@ -1133,6 +1159,8 @@ export function AdminComplejosView() {
       parsedMonto > 99999999.99
     ) {
       fieldErrs.monto_cobrado = "Ingresa un monto válido mayor o igual a 0.00.";
+    } else if (renovarReasonRequired && !renovarObservaciones.trim()) {
+      fieldErrs.observaciones = "Indica el motivo por el que el monto difiere del precio del plan.";
     }
 
     if (Object.keys(fieldErrs).length > 0) {
@@ -1140,7 +1168,10 @@ export function AdminComplejosView() {
       return;
     }
 
-    detailMutationAbortRef.current?.abort();
+    const releaseSubmit = acquireDetailSubmit();
+    if (!releaseSubmit) {
+      return;
+    }
     const controller = new AbortController();
     detailMutationAbortRef.current = controller;
 
@@ -1178,9 +1209,7 @@ export function AdminComplejosView() {
         return;
       }
       if (err instanceof ApiClientError) {
-        if (Object.keys(err.details).length > 0) {
-          setRenovarFieldErrors(err.details);
-        }
+        setRenovarFieldErrors(subscriptionFieldErrors(err));
         setRenovarGeneralError(err.message);
       } else {
         setRenovarGeneralError(
@@ -1188,6 +1217,7 @@ export function AdminComplejosView() {
         );
       }
     } finally {
+      releaseSubmit();
       if (!controller.signal.aborted) {
         setRenovando(false);
       }
@@ -1198,7 +1228,7 @@ export function AdminComplejosView() {
     event: FormEvent<HTMLFormElement>
   ) => {
     event.preventDefault();
-    if (!selectedComplejoId || cambiandoEstado) {
+    if (!selectedComplejoId) {
       return;
     }
 
@@ -1210,7 +1240,10 @@ export function AdminComplejosView() {
       return;
     }
 
-    detailMutationAbortRef.current?.abort();
+    const releaseSubmit = acquireDetailSubmit();
+    if (!releaseSubmit) {
+      return;
+    }
     const controller = new AbortController();
     detailMutationAbortRef.current = controller;
 
@@ -1256,6 +1289,7 @@ export function AdminComplejosView() {
         );
       }
     } finally {
+      releaseSubmit();
       if (!controller.signal.aborted) {
         setCambiandoEstado(false);
       }
@@ -2146,10 +2180,13 @@ export function AdminComplejosView() {
                     className="mb-1 block text-xs font-semibold text-[#475569]"
                   >
                     Observaciones{" "}
-                    <span className="font-normal text-[#64748B]">(opc.)</span>
+                    <span className="font-normal text-[#64748B]">
+                      {createReasonRequired ? "(indica el motivo del ajuste)" : "(opc.)"}
+                    </span>
                   </label>
                   <textarea
                     id="create-complejo-obs"
+                    aria-required={createReasonRequired}
                     rows={2}
                     maxLength={2000}
                     value={createObservaciones}
@@ -2771,11 +2808,12 @@ export function AdminComplejosView() {
                               >
                                 Observaciones{" "}
                                 <span className="font-normal text-[#64748B]">
-                                  (opc.)
+                                  {renovarReasonRequired ? "(indica el motivo del ajuste)" : "(opc.)"}
                                 </span>
                               </label>
                               <textarea
                                 id="renovar-obs"
+                                aria-required={renovarReasonRequired}
                                 rows={2}
                                 maxLength={2000}
                                 value={renovarObservaciones}

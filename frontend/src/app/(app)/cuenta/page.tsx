@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 
 export default function CuentaPage() {
   return (
-    <RoleGuard allowedRoles={["SUPER_ADMIN", "DUENO", "JUGADOR"]}>
+    <RoleGuard allowedRoles={["SUPER_ADMIN", "DUENO", "RECEPCIONISTA", "JUGADOR"]}>
       <CuentaView />
     </RoleGuard>
   );

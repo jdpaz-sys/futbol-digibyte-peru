@@ -1,9 +1,10 @@
 import { SITE_CONFIG } from "@/shared/site-config";
-import { invalidateCache } from "@/webapp/api/cache";
+import { withSessionLock } from "@/webapp/api/sessionLock";
 import {
-  clearStoredSession,
-  getStoredSession,
-  setStoredSession,
+  clearSession,
+  getSession,
+  getSessionScope,
+  setSession,
 } from "@/webapp/api/storage";
 import {
   ApiClientError,
@@ -15,48 +16,68 @@ import type { AuthTokensResponse } from "@/webapp/types/auth";
 
 const REQUEST_TIMEOUT_MS = 12_000;
 
-let refreshInFlightPromise: Promise<AuthTokensResponse> | null = null;
+export const FRESH_TOKEN_MARGIN_MS = 5_000;
+let refreshInFlight: Promise<NonNullable<ReturnType<typeof getSession>>> | null = null;
 
 export interface ApiRequestOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: Record<string, unknown> | FormData;
   headers?: Record<string, string>;
   auth?: boolean;
+  credentials?: RequestCredentials;
+  retryUnauthorized?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
 
-export function getApiBaseUrl(): string {
-  const configured = SITE_CONFIG.apiBaseUrl.replace(/\/+$/, "");
-  if (typeof window === "undefined") {
-    return configured;
+function isLoopback(host: string): boolean {
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+function getApiBaseUrl(): string {
+  const url = new URL(SITE_CONFIG.apiBaseUrl);
+  if (typeof window !== "undefined") {
+    const { hostname, protocol } = window.location;
+    if (
+      process.env.NODE_ENV !== "production" &&
+      (isLoopback(hostname) || /^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname))
+    ) {
+      const port = url.port || "8080";
+      url.hostname = hostname;
+      url.protocol = protocol;
+      url.port = port;
+    }
+    if (protocol === "https:" && url.protocol !== "https:") {
+      throw insecureApiUrl();
+    }
   }
-  const browserHost = window.location.hostname;
   if (
-    browserHost &&
-    browserHost !== "localhost" &&
-    browserHost !== "127.0.0.1"
+    !["http:", "https:"].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    (process.env.NODE_ENV === "production" &&
+      url.protocol === "http:" &&
+      !isLoopback(url.hostname))
   ) {
-    return configured.replace(
-      /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/,
-      (_match, _localHost, port?: string) =>
-        `http://${browserHost}${port ?? ""}`
-    );
+    throw insecureApiUrl();
   }
-  return configured;
+  return url.href.replace(/\/+$/, "");
+}
+
+function insecureApiUrl(): ApiClientError {
+  return new ApiClientError({
+    status: 0,
+    code: "INSECURE_API_URL",
+    message: "Configura NEXT_PUBLIC_API_URL con una URL HTTPS para conectar con la API.",
+  });
 }
 
 function buildUrl(path: string): string {
-  if (/^https?:\/\//i.test(path)) {
-    return path;
-  }
   const base = getApiBaseUrl();
   if (path.startsWith("/api/v1/")) {
-    const originBase = base.replace(/\/api\/v1$/, "");
-    return `${originBase}${path}`;
+    return `${base.replace(/\/api\/v1$/, "")}${path}`;
   }
-  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  return `${base}${normalizedPath}`;
+  return `${base}/${path.replace(/^\/+/, "")}`;
 }
 
 function createTimedSignal(
@@ -156,106 +177,71 @@ async function parseErrorResponse(response: Response): Promise<ApiClientError> {
   });
 }
 
-async function executeRawRefresh(
-  refreshToken: string,
-  signal?: AbortSignal
-): Promise<AuthTokensResponse> {
-  const timed = createTimedSignal(signal, REQUEST_TIMEOUT_MS);
-  try {
-    const response = await fetch(buildUrl("/auth/refresh"), {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ refresh_token: refreshToken }),
-      signal: timed.signal,
-    });
+function expiredSession(): ApiClientError {
+  return new ApiClientError({
+    status: 401,
+    code: "UNAUTHORIZED",
+    message: "Sesión expirada. Ingresa nuevamente.",
+  });
+}
 
-    if (!response.ok) {
-      const apiErr = await parseErrorResponse(response);
-      if (
-        response.status === 401 ||
-        response.status === 403 ||
-        response.status === 400
-      ) {
-        clearStoredSession();
-        invalidateCache();
-      }
-      throw apiErr;
+export function refreshSession(rejectedAccessToken?: string) {
+  if (refreshInFlight) {
+    return refreshInFlight;
+  }
+
+  const scope = getSessionScope();
+  refreshInFlight = withSessionLock(async () => {
+    const current = getSession();
+    if (
+      current &&
+      current.accessToken !== rejectedAccessToken &&
+      current.expiresAt > Date.now() + FRESH_TOKEN_MARGIN_MS
+    ) {
+      return current;
+    }
+    if (getSessionScope() !== scope) {
+      throw expiredSession();
     }
 
-    const envelope =
-      (await response.json()) as ApiSuccessEnvelope<AuthTokensResponse>;
-    setStoredSession(envelope.data);
-    return envelope.data;
-  } catch (error) {
-    if (timed.didTimeout()) {
-      throw new ApiClientError({
-        status: 0,
-        code: "REQUEST_TIMEOUT",
-        message:
-          "Tiempo de espera agotado al renovar la sesión. Verifica tu red.",
-        isTimeout: true,
-        isNetworkError: true,
+    try {
+      const tokens = await apiRequest<AuthTokensResponse>("/auth/refresh", {
+        method: "POST",
+        auth: false,
+        credentials: "include",
       });
-    }
-    if (isAbortError(error) || error instanceof ApiClientError) {
+      if (getSessionScope() !== scope) {
+        throw expiredSession();
+      }
+      return setSession(tokens);
+    } catch (error) {
+      if (
+        getSessionScope() === scope &&
+        error instanceof ApiClientError &&
+        [400, 401, 403].includes(error.status)
+      ) {
+        clearSession();
+      }
       throw error;
     }
-    throw new ApiClientError({
-      status: 0,
-      code: "NETWORK_ERROR",
-      message: "Sin conexión con el servidor. Verifica tu red móvil o Wi-Fi.",
-      isNetworkError: true,
-    });
-  } finally {
-    timed.cleanup();
-  }
-}
-
-/**
- * Mutex atómico para rotación GETDEL de Refresh Token en Valkey.
- * Garantiza que múltiples 401 concurrentes compartan una sola promesa en vuelo.
- */
-export function refreshSessionWithMutex(
-  overrideRefreshToken?: string,
-  signal?: AbortSignal
-): Promise<AuthTokensResponse> {
-  if (refreshInFlightPromise) {
-    return refreshInFlightPromise;
-  }
-
-  const token = overrideRefreshToken ?? getStoredSession()?.refreshToken ?? "";
-  if (!token) {
-    clearStoredSession();
-    invalidateCache();
-    return Promise.reject(
-      new ApiClientError({
-        status: 401,
-        code: "UNAUTHORIZED",
-        message: "Sesión expirada. Ingresa nuevamente.",
-      })
-    );
-  }
-
-  refreshInFlightPromise = executeRawRefresh(token, signal).finally(() => {
-    refreshInFlightPromise = null;
+  }).finally(() => {
+    refreshInFlight = null;
   });
-
-  return refreshInFlightPromise;
+  return refreshInFlight;
 }
 
-async function performFetch(
+type HttpResult<T> = { data: T } | { error: ApiClientError };
+
+async function performFetch<T>(
   path: string,
   options: ApiRequestOptions,
-  isRetry: boolean
-): Promise<Response> {
+  accessToken?: string
+): Promise<HttpResult<T>> {
   const {
     method = "GET",
     body,
     headers: customHeaders,
-    auth = true,
+    credentials,
     signal: callerSignal,
     timeoutMs = REQUEST_TIMEOUT_MS,
   } = options;
@@ -270,11 +256,8 @@ async function performFetch(
     headers["Content-Type"] = "application/json";
   }
 
-  if (auth) {
-    const session = getStoredSession();
-    if (session?.accessToken) {
-      headers.Authorization = `Bearer ${session.accessToken}`;
-    }
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
   }
 
   const timed = createTimedSignal(callerSignal, timeoutMs);
@@ -283,6 +266,9 @@ async function performFetch(
     const response = await fetch(buildUrl(path), {
       method,
       headers,
+      credentials,
+      cache: "no-store",
+      redirect: "error",
       body:
         body === undefined
           ? undefined
@@ -292,19 +278,16 @@ async function performFetch(
       signal: timed.signal,
     });
 
-    if (response.status === 401 && auth && !isRetry) {
-      const currentSession = getStoredSession();
-      if (!currentSession?.refreshToken) {
-        clearStoredSession();
-        invalidateCache();
-        throw await parseErrorResponse(response);
-      }
-
-      await refreshSessionWithMutex(undefined, callerSignal);
-      return performFetch(path, options, true);
+    if (!response.ok) {
+      const error = await parseErrorResponse(response);
+      timed.signal.throwIfAborted();
+      return { error };
     }
-
-    return response;
+    if (response.status === 204) {
+      return { data: undefined as T };
+    }
+    const envelope = (await response.json()) as ApiSuccessEnvelope<T>;
+    return { data: envelope.data };
   } catch (error) {
     if (timed.didTimeout()) {
       throw new ApiClientError({
@@ -335,18 +318,41 @@ export async function apiRequest<T>(
   path: string,
   options: ApiRequestOptions = {}
 ): Promise<T> {
-  const response = await performFetch(path, options, false);
-
-  if (!response.ok) {
-    throw await parseErrorResponse(response);
+  const { auth = true, retryUnauthorized = true, signal } = options;
+  const scope = getSessionScope();
+  const accessToken = auth ? getSession()?.accessToken : undefined;
+  if (auth && !accessToken) {
+    throw expiredSession();
   }
 
-  if (response.status === 204) {
-    return undefined as T;
+  function checkScope(): void {
+    signal?.throwIfAborted();
+    if (auth && scope !== getSessionScope()) {
+      throw new DOMException("La sesión cambió.", "AbortError");
+    }
   }
 
-  const envelope = (await response.json()) as ApiSuccessEnvelope<T>;
-  return envelope.data;
+  let result = await performFetch<T>(path, options, accessToken);
+  checkScope();
+  let usedToken = accessToken;
+  if (auth && retryUnauthorized && "error" in result && result.error.status === 401) {
+    const renewed = await refreshSession(accessToken);
+    checkScope();
+    usedToken = renewed.accessToken;
+    result = await performFetch<T>(path, options, usedToken);
+    checkScope();
+  }
+  if ("error" in result) {
+    if (auth && retryUnauthorized && result.error.status === 401) {
+      await withSessionLock(async () => {
+        if (scope === getSessionScope() && getSession()?.accessToken === usedToken) {
+          clearSession();
+        }
+      });
+    }
+    throw result.error;
+  }
+  return result.data;
 }
 
 export function toFiniteNumber(value: unknown, fallback = 0): number {
@@ -358,41 +364,4 @@ export function toFiniteNumber(value: unknown, fallback = 0): number {
     return Number.isFinite(parsed) ? parsed : fallback;
   }
   return fallback;
-}
-
-export function resolveMediaUrl(path: string | null | undefined): string {
-  if (!path) {
-    return "";
-  }
-  const trimmed = path.trim();
-  if (!trimmed) {
-    return "";
-  }
-  if (/^(https?:|blob:|data:)/i.test(trimmed)) {
-    return trimmed;
-  }
-  return buildUrl(trimmed);
-}
-
-export async function fetchAuthenticatedBlobUrl(
-  path: string,
-  signal?: AbortSignal
-): Promise<string> {
-  const response = await performFetch(
-    path,
-    {
-      method: "GET",
-      headers: { Accept: "*/*" },
-      auth: true,
-      signal,
-    },
-    false
-  );
-
-  if (!response.ok) {
-    throw await parseErrorResponse(response);
-  }
-
-  const blob = await response.blob();
-  return URL.createObjectURL(blob);
 }

@@ -14,18 +14,16 @@ import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { changePassword, updateMe } from "@/webapp/api/auth";
 import { useAuth } from "@/webapp/features/auth/AuthContext";
+import { useSubmitLock } from "@/webapp/hooks/useSubmitLock";
 import { ApiClientError, isAbortError } from "@/webapp/types/api";
-import type { UpdateProfileRequest, UserProfile } from "@/webapp/types/auth";
+import type { UpdateProfileRequest, AuthUser, UserRole } from "@/webapp/types/auth";
 
-function formatRoleLabel(rol: string): string {
-  if (rol === "SUPER_ADMIN") {
-    return "Super Administrador";
-  }
-  if (rol === "DUENO") {
-    return "Dueño de Complejo";
-  }
-  return "Jugador";
-}
+const ROLE_LABELS: Record<UserRole, string> = {
+  SUPER_ADMIN: "Super Administrador",
+  DUENO: "Dueño de Complejo",
+  RECEPCIONISTA: "Recepcionista",
+  JUGADOR: "Jugador",
+};
 
 function formatShortDate(iso: string | null | undefined): string {
   if (!iso) {
@@ -43,11 +41,10 @@ function formatShortDate(iso: string | null | undefined): string {
 }
 
 interface ProfileFormCardProps {
-  user: UserProfile;
-  onSynced: (updated: UserProfile) => void;
+  user: AuthUser;
 }
 
-function ProfileFormCard({ user, onSynced }: ProfileFormCardProps) {
+function ProfileFormCard({ user }: ProfileFormCardProps) {
   const isSuperAdmin = user.rol === "SUPER_ADMIN";
   const [nombreCompleto, setNombreCompleto] = useState(user.nombre_completo);
   const [telefono, setTelefono] = useState(user.telefono ?? "");
@@ -117,11 +114,10 @@ function ProfileFormCard({ user, onSynced }: ProfileFormCardProps) {
 
     setSavingProfile(true);
     try {
-      const updated = await updateMe(diffPayload, controller.signal);
+      await updateMe(diffPayload, controller.signal);
       if (controller.signal.aborted) {
         return;
       }
-      onSynced(updated);
       setProfileSuccess("Perfil actualizado correctamente.");
     } catch (err: unknown) {
       if (controller.signal.aborted || isAbortError(err)) {
@@ -252,7 +248,7 @@ function ProfileFormCard({ user, onSynced }: ProfileFormCardProps) {
 }
 
 export function CuentaView() {
-  const { user, syncUser, signOut } = useAuth();
+  const { user, signOut } = useAuth();
   const router = useRouter();
 
   const [passwordActual, setPasswordActual] = useState("");
@@ -265,9 +261,9 @@ export function CuentaView() {
     Record<string, string>
   >({});
   const [passwordError, setPasswordError] = useState<string | null>(null);
-  const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
 
   const [loggingOut, setLoggingOut] = useState(false);
+  const acquirePasswordSubmit = useSubmitLock();
   const passwordAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -284,13 +280,6 @@ export function CuentaView() {
 
   const handlePasswordSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (savingPassword) {
-      return;
-    }
-
-    setPasswordError(null);
-    setPasswordSuccess(null);
-    setPasswordFieldErrors({});
 
     const errs: Record<string, string> = {};
     if (!passwordActual) {
@@ -312,13 +301,18 @@ export function CuentaView() {
       return;
     }
 
-    passwordAbortRef.current?.abort();
+    const releaseSubmit = acquirePasswordSubmit();
+    if (!releaseSubmit) {
+      return;
+    }
     const controller = new AbortController();
     passwordAbortRef.current = controller;
 
+    setPasswordError(null);
+    setPasswordFieldErrors({});
     setSavingPassword(true);
     try {
-      const res = await changePassword(
+      await changePassword(
         {
           password_actual: passwordActual,
           password_nueva: passwordNueva,
@@ -333,7 +327,7 @@ export function CuentaView() {
       setPasswordActual("");
       setPasswordNueva("");
       setConfirmPassword("");
-      setPasswordSuccess(res.message);
+      router.replace(isSuperAdmin ? "/admin/acceso" : "/login");
     } catch (err: unknown) {
       if (controller.signal.aborted || isAbortError(err)) {
         return;
@@ -353,6 +347,7 @@ export function CuentaView() {
         setPasswordError("No se pudo actualizar la contraseña.");
       }
     } finally {
+      releaseSubmit();
       if (!controller.signal.aborted) {
         setSavingPassword(false);
       }
@@ -394,7 +389,7 @@ export function CuentaView() {
                   {user.nombre_completo}
                 </h2>
                 <span className="inline-flex items-center rounded-full bg-[#EFF6FF] px-2.5 py-0.5 text-[11px] font-bold text-[#1E40AF]">
-                  {formatRoleLabel(user.rol)}
+                  {ROLE_LABELS[user.rol]}
                 </span>
               </div>
               <p className="truncate text-sm text-[#475569]">{user.email}</p>
@@ -422,7 +417,6 @@ export function CuentaView() {
         <ProfileFormCard
           key={`${user.id}:${user.nombre_completo}:${user.telefono ?? ""}`}
           user={user}
-          onSynced={syncUser}
         />
 
         {/* Cambiar Contraseña */}
@@ -440,13 +434,6 @@ export function CuentaView() {
             Al guardar una nueva clave se revocan automáticamente las sesiones
             de refresco activas en otros dispositivos.
           </p>
-
-          {passwordSuccess && (
-            <output className="mb-4 flex items-start gap-2 rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] p-3 text-xs font-medium text-[#065F46]">
-              <Check className="mt-0.5 h-4 w-4 shrink-0 text-[#059669]" />
-              <span>{passwordSuccess}</span>
-            </output>
-          )}
 
           {passwordError && (
             <div

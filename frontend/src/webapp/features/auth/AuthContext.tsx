@@ -2,70 +2,32 @@
 
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
-  useMemo,
+  useState,
   useSyncExternalStore,
 } from "react";
-import { getMe, logout as apiLogout } from "@/webapp/api/auth";
-import { invalidateCache } from "@/webapp/api/cache";
+import { logout } from "@/webapp/api/auth";
+import { refreshSession } from "@/webapp/api/client";
 import {
-  clearStoredSession,
-  getStoredSession,
-  type StoredSession,
-  setStoredSession,
+  getSession,
+  removeLegacySession,
   subscribeSessionChange,
-  updateStoredUser,
 } from "@/webapp/api/storage";
-import { ApiClientError } from "@/webapp/types/api";
-import type {
-  AuthTokensResponse,
-  UserProfile,
-  UserRole,
-} from "@/webapp/types/auth";
+import type { AuthUser, UserRole } from "@/webapp/types/auth";
 
-export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
+type AuthStatus = "loading" | "authenticated" | "unauthenticated";
 
-export interface AuthContextValue {
-  user: UserProfile | null;
+interface AuthContextValue {
+  user: AuthUser | null;
   status: AuthStatus;
   isAuthenticated: boolean;
-  applySession: (tokens: AuthTokensResponse) => void;
-  syncUser: (nextUser: UserProfile) => void;
-  refreshProfile: () => Promise<UserProfile | null>;
   signOut: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
-
-const SERVER_UNHYDRATED = Symbol("fdp_auth_unhydrated");
-type SessionSnapshot = StoredSession | null | typeof SERVER_UNHYDRATED;
-
-function subscribeStore(onStoreChange: () => void): () => void {
-  return subscribeSessionChange(() => {
-    onStoreChange();
-  });
-}
-
-function getClientSessionSnapshot(): SessionSnapshot {
-  return getStoredSession();
-}
-
-function getServerSessionSnapshot(): SessionSnapshot {
-  return SERVER_UNHYDRATED;
-}
-
-let hydrationMePromise: Promise<UserProfile> | null = null;
-
-function fetchDeduplicatedMe(): Promise<UserProfile> {
-  if (!hydrationMePromise) {
-    hydrationMePromise = getMe().finally(() => {
-      hydrationMePromise = null;
-    });
-  }
-  return hydrationMePromise;
-}
+const getServerSnapshot = () => null;
+let bootstrap: Promise<unknown> | undefined;
 
 export function getHomeRouteForRole(rol: UserRole): string {
   switch (rol) {
@@ -73,88 +35,45 @@ export function getHomeRouteForRole(rol: UserRole): string {
       return "/admin";
     case "DUENO":
       return "/dueno";
+    case "RECEPCIONISTA":
+      return "/cuenta";
     case "JUGADOR":
       return "/explorar";
   }
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const snapshot = useSyncExternalStore(
-    subscribeStore,
-    getClientSessionSnapshot,
-    getServerSessionSnapshot
+  const session = useSyncExternalStore(
+    subscribeSessionChange,
+    getSession,
+    getServerSnapshot
   );
-
-  const status: AuthStatus =
-    snapshot === SERVER_UNHYDRATED
-      ? "loading"
-      : snapshot === null
-        ? "unauthenticated"
-        : "authenticated";
-
-  const user: UserProfile | null =
-    snapshot === SERVER_UNHYDRATED || snapshot === null ? null : snapshot.user;
-
-  const activeUserId = user?.id ?? null;
+  const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
-    if (!activeUserId) {
-      return;
-    }
+    removeLegacySession();
+    bootstrap ??= refreshSession().catch(() => undefined);
     let active = true;
-
-    fetchDeduplicatedMe().catch((err: unknown) => {
-      if (!active) {
-        return;
-      }
-      if (
-        err instanceof ApiClientError &&
-        (err.status === 401 || err.status === 403)
-      ) {
-        clearStoredSession();
-        invalidateCache();
+    void bootstrap.then(() => {
+      if (active) {
+        setHydrated(true);
       }
     });
-
     return () => {
       active = false;
     };
-  }, [activeUserId]);
-
-  const applySession = useCallback((tokens: AuthTokensResponse) => {
-    setStoredSession(tokens);
   }, []);
 
-  const syncUser = useCallback((nextUser: UserProfile) => {
-    updateStoredUser(nextUser);
-  }, []);
+  const user = hydrated ? session?.user ?? null : null;
+  const status = hydrated ? (user ? "authenticated" : "unauthenticated") : "loading";
 
-  const refreshProfile = useCallback(async (): Promise<UserProfile | null> => {
-    const current = getStoredSession();
-    if (!current) {
-      return null;
-    }
-    return fetchDeduplicatedMe();
-  }, []);
-
-  const signOut = useCallback(async () => {
-    await apiLogout();
-  }, []);
-
-  const value = useMemo<AuthContextValue>(
-    () => ({
-      user,
-      status,
-      isAuthenticated: status === "authenticated" && user !== null,
-      applySession,
-      syncUser,
-      refreshProfile,
-      signOut,
-    }),
-    [user, status, applySession, syncUser, refreshProfile, signOut]
+  return (
+    <AuthContext.Provider
+      value={{ user, status, isAuthenticated: status === "authenticated", signOut: logout }}
+    >
+      {children}
+    </AuthContext.Provider>
   );
-
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth(): AuthContextValue {

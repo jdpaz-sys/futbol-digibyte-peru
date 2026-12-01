@@ -41,6 +41,10 @@ export function resolveNavItems(
     ];
   }
 
+  if (rol === "RECEPCIONISTA") {
+    return [{ label: "Cuenta", href: "/cuenta", icon: UserCog }];
+  }
+
   return [
     { label: "Explorar", href: "/explorar", icon: Compass },
     { label: "Reservas", href: "/mis-reservas", icon: CalendarCheck2 },

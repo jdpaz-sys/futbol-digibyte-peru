@@ -13,6 +13,7 @@ import {
   subscribeCache,
   subscribeInvalidation,
 } from "@/webapp/api/cache";
+import { getSessionScope } from "@/webapp/api/storage";
 import { ApiClientError, isAbortError } from "@/webapp/types/api";
 
 export interface UseSwrResourceOptions {
@@ -59,17 +60,18 @@ export function useSwrResource<T>(
     activeAbortRef.current?.abort();
     const controller = new AbortController();
     activeAbortRef.current = controller;
+    const scope = getSessionScope();
     setIsValidating(true);
 
     try {
       const fresh = await fetcherRef.current(controller.signal);
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || scope !== getSessionScope()) {
         return;
       }
       setCachedData(key, fresh);
       setError(null);
     } catch (err: unknown) {
-      if (controller.signal.aborted || isAbortError(err)) {
+      if (controller.signal.aborted || scope !== getSessionScope() || isAbortError(err)) {
         return;
       }
       if (err instanceof ApiClientError) {
@@ -96,48 +98,19 @@ export function useSwrResource<T>(
       return;
     }
 
-    activeAbortRef.current?.abort();
-    const controller = new AbortController();
-    activeAbortRef.current = controller;
-
-    const execute = async () => {
-      setIsValidating(true);
-      try {
-        const fresh = await fetcherRef.current(controller.signal);
-        if (controller.signal.aborted) {
-          return;
-        }
-        setCachedData(key, fresh);
-        setError(null);
-      } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err)) {
-          return;
-        }
-        if (err instanceof ApiClientError) {
-          setError(err);
-        } else {
-          setError(
-            new ApiClientError({
-              status: 0,
-              code: "UNKNOWN_ERROR",
-              message: "No se pudo actualizar la información.",
-            })
-          );
-        }
-      } finally {
-        if (!controller.signal.aborted) {
-          setIsValidating(false);
-        }
+    let active = true;
+    queueMicrotask(() => {
+      if (active) {
+        void revalidate();
       }
-    };
-
-    void execute();
+    });
 
     const unsubscribeInvalidation = subscribeInvalidation(key, () => {
       void revalidate();
     });
 
     return () => {
+      active = false;
       unsubscribeInvalidation();
       activeAbortRef.current?.abort();
     };

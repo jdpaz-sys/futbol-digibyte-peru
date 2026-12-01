@@ -1,116 +1,90 @@
-import { invalidateCache } from "@/webapp/api/cache";
-import { apiRequest, refreshSessionWithMutex } from "@/webapp/api/client";
+import { apiRequest, FRESH_TOKEN_MARGIN_MS, refreshSession } from "@/webapp/api/client";
+import { withSessionLock } from "@/webapp/api/sessionLock";
 import {
-  clearStoredSession,
-  getStoredSession,
-  setStoredSession,
-  updateStoredUser,
+  clearSession,
+  getSession,
+  getSessionScope,
+  removeLegacySession,
+  setSession,
+  updateSessionUser,
 } from "@/webapp/api/storage";
+import { ApiClientError } from "@/webapp/types/api";
 import type {
   AuthTokensResponse,
+  AuthUser,
   ChangePasswordRequest,
-  ChangePasswordResponse,
   LoginRequest,
   MeResponse,
-  MessageResponse,
-  RegisterJugadorRequest,
-  RegisterResponse,
   UpdateProfileRequest,
-  UserProfile,
+  UserRole,
 } from "@/webapp/types/auth";
 
-export interface LoginOptions {
-  signal?: AbortSignal;
-  persistSession?: boolean;
-}
-
-export async function login(
-  input: LoginRequest,
-  options: LoginOptions = {}
-): Promise<AuthTokensResponse> {
-  const { signal, persistSession = true } = options;
-  const payload: Record<string, unknown> = {
-    email: input.email.trim(),
-    password: input.password,
-  };
-
-  const tokens = await apiRequest<AuthTokensResponse>("/auth/login", {
-    method: "POST",
-    body: payload,
-    auth: false,
-    signal,
-  });
-
-  if (persistSession) {
-    setStoredSession(tokens);
-  }
-
-  return tokens;
-}
-
-export async function registerJugador(
-  input: RegisterJugadorRequest,
-  signal?: AbortSignal
-): Promise<UserProfile> {
-  const payload: Record<string, unknown> = {
-    email: input.email.trim(),
-    password: input.password,
-    nombre_completo: input.nombre_completo.trim(),
-    telefono: input.telefono.trim(),
-  };
-
-  const res = await apiRequest<RegisterResponse>("/auth/register", {
-    method: "POST",
-    body: payload,
-    auth: false,
-    signal,
-  });
-
-  return res.user;
-}
-
-export async function refreshTokens(
-  refreshTokenOverride?: string,
-  signal?: AbortSignal
-): Promise<AuthTokensResponse> {
-  return refreshSessionWithMutex(refreshTokenOverride, signal);
-}
-
-export async function logout(refreshTokenOverride?: string): Promise<void> {
-  const token =
-    refreshTokenOverride ?? getStoredSession()?.refreshToken ?? "";
-
+async function endSession(): Promise<void> {
   try {
-    if (token) {
-      await apiRequest<MessageResponse>("/auth/logout", {
-        method: "POST",
-        body: { refresh_token: token },
-        auth: false,
-        timeoutMs: 6_000,
+    await apiRequest("/auth/logout", {
+      method: "POST",
+      auth: false,
+      credentials: "include",
+      timeoutMs: 6_000,
+    });
+  } catch {
+    // El cierre local también se aplica si la cookie ya expiró o no hay red.
+  } finally {
+    clearSession();
+  }
+}
+
+export function login(
+  input: LoginRequest,
+  requiredRole: UserRole,
+  signal?: AbortSignal
+): Promise<void> {
+  return withSessionLock(async () => {
+    signal?.throwIfAborted();
+    removeLegacySession();
+    const tokens = await apiRequest<AuthTokensResponse>("/auth/login", {
+      method: "POST",
+      body: { email: input.email.trim(), password: input.password },
+      auth: false,
+      credentials: "include",
+    });
+
+    if (tokens.user.rol !== requiredRole || !tokens.user.activo) {
+      await endSession();
+      throw new ApiClientError({
+        status: 401,
+        code: "INVALID_CREDENTIALS",
+        message: "Credenciales inválidas",
       });
     }
+
+    setSession(tokens, true);
+  });
+}
+
+export async function logout(scope = getSessionScope()): Promise<void> {
+  try {
+    await withSessionLock(async () => {
+      if (scope === getSessionScope()) {
+        await endSession();
+      }
+    });
   } catch {
-    // El cierre local continúa incluso si el token ya expiró o no hay red
-  } finally {
-    clearStoredSession();
-    invalidateCache();
+    if (scope === getSessionScope()) {
+      clearSession();
+    }
   }
 }
 
-export async function getMe(signal?: AbortSignal): Promise<UserProfile> {
-  const res = await apiRequest<MeResponse>("/auth/me", {
-    method: "GET",
-    auth: true,
-    signal,
-  });
-  updateStoredUser(res.user);
-  return res.user;
+export async function getMe(signal?: AbortSignal): Promise<AuthUser> {
+  const response = await apiRequest<MeResponse>("/auth/me", { signal });
+  return response.user;
 }
 
 export async function updateMe(
   input: UpdateProfileRequest,
   signal?: AbortSignal
-): Promise<UserProfile> {
+): Promise<void> {
   const payload: Record<string, unknown> = {};
   if (input.nombre_completo !== undefined) {
     payload.nombre_completo = input.nombre_completo.trim();
@@ -119,29 +93,52 @@ export async function updateMe(
     payload.telefono = input.telefono.trim();
   }
 
-  const res = await apiRequest<MeResponse>("/auth/me", {
+  const scope = getSessionScope();
+  const response = await apiRequest<MeResponse>("/auth/me", {
     method: "PATCH",
     body: payload,
-    auth: true,
     signal,
   });
-  updateStoredUser(res.user);
-  return res.user;
+  if (getSessionScope() === scope) {
+    updateSessionUser(response.user);
+  }
 }
 
 export async function changePassword(
   input: ChangePasswordRequest,
   signal?: AbortSignal
-): Promise<ChangePasswordResponse> {
-  const payload: Record<string, unknown> = {
-    password_actual: input.password_actual,
-    password_nueva: input.password_nueva,
-  };
+): Promise<void> {
+  const scope = getSessionScope();
+  const current = getSession();
+  if (current && current.expiresAt <= Date.now() + FRESH_TOKEN_MARGIN_MS) {
+    await refreshSession();
+  }
 
-  return apiRequest<ChangePasswordResponse>("/auth/change-password", {
-    method: "POST",
-    body: payload,
-    auth: true,
-    signal,
+  await withSessionLock(async () => {
+    if (scope !== getSessionScope()) {
+      throw new DOMException("La sesión cambió.", "AbortError");
+    }
+    signal?.throwIfAborted();
+    try {
+      await apiRequest("/auth/change-password", {
+        method: "POST",
+        body: {
+          password_actual: input.password_actual,
+          password_nueva: input.password_nueva,
+        },
+        credentials: "include",
+        retryUnauthorized: false,
+      });
+    } catch (error) {
+      if (
+        error instanceof ApiClientError &&
+        error.status === 401 &&
+        error.code !== "INVALID_CURRENT_PASSWORD"
+      ) {
+        clearSession();
+      }
+      throw error;
+    }
+    clearSession();
   });
 }

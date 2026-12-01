@@ -1,161 +1,112 @@
-import type { AuthTokensResponse, UserProfile } from "@/webapp/types/auth";
+import { invalidateCache } from "@/webapp/api/cache";
+import type { AuthTokensResponse, AuthUser } from "@/webapp/types/auth";
 
-const SESSION_STORAGE_KEY = "fdp_auth_session_v1";
+const LEGACY_SESSION_KEY = "fdp_auth_session_v1";
+const CHANNEL_NAME = "futbol-digibyte-auth";
 
-export interface StoredSession {
+interface Session {
   accessToken: string;
-  refreshToken: string;
   expiresAt: number;
-  user: UserProfile;
+  user: AuthUser;
 }
 
-type SessionListener = (session: StoredSession | null) => void;
+type SessionMessage =
+  | { type: "SESSION_UPDATED"; session: Session; newLogin: boolean }
+  | { type: "SESSION_CLEARED" };
 
-let memorySession: StoredSession | null | undefined = undefined;
-const listeners = new Set<SessionListener>();
-let storageEventBound = false;
+let session: Session | null = null;
+let sessionScope = 0;
+let channel: BroadcastChannel | null | undefined;
+const listeners = new Set<() => void>();
 
-function isValidUserProfile(raw: unknown): raw is UserProfile {
-  if (!raw || typeof raw !== "object") {
-    return false;
-  }
-  const candidate = raw as Record<string, unknown>;
-  return (
-    typeof candidate.id === "string" &&
-    (candidate.rol === "SUPER_ADMIN" ||
-      candidate.rol === "DUENO" ||
-      candidate.rol === "JUGADOR") &&
-    typeof candidate.email === "string" &&
-    typeof candidate.nombre_completo === "string"
-  );
-}
-
-function parseRawSession(raw: string | null): StoredSession | null {
-  if (!raw) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(raw) as Partial<StoredSession>;
-    if (
-      typeof parsed.accessToken !== "string" ||
-      !parsed.accessToken ||
-      typeof parsed.refreshToken !== "string" ||
-      !parsed.refreshToken ||
-      typeof parsed.expiresAt !== "number" ||
-      !isValidUserProfile(parsed.user)
-    ) {
-      return null;
-    }
-    return {
-      accessToken: parsed.accessToken,
-      refreshToken: parsed.refreshToken,
-      expiresAt: parsed.expiresAt,
-      user: parsed.user,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function ensureCrossTabSync(): void {
-  if (storageEventBound || typeof window === "undefined") {
+export function removeLegacySession(): void {
+  if (typeof window === "undefined") {
     return;
   }
-  storageEventBound = true;
-  window.addEventListener("storage", (event: StorageEvent) => {
-    if (event.key !== SESSION_STORAGE_KEY) {
-      return;
+  for (const storage of ["localStorage", "sessionStorage"] as const) {
+    try {
+      window[storage].removeItem(LEGACY_SESSION_KEY);
+    } catch {
+      // El navegador puede bloquear el acceso al almacenamiento.
     }
-    memorySession = parseRawSession(event.newValue);
-    notifySessionListeners(memorySession);
-  });
-}
-
-function notifySessionListeners(session: StoredSession | null): void {
-  for (const listener of listeners) {
-    listener(session);
   }
 }
 
-export function getStoredSession(): StoredSession | null {
-  if (typeof window === "undefined") {
+function applySession(next: Session | null, newLogin = false): void {
+  const scopeChanged =
+    !next ||
+    newLogin ||
+    session?.user.id !== next.user.id ||
+    session.user.rol !== next.user.rol ||
+    (session.user.complejo_id ?? null) !== (next.user.complejo_id ?? null) ||
+    session.user.activo !== next.user.activo;
+  session = next;
+  if (scopeChanged) {
+    sessionScope += 1;
+    invalidateCache();
+  }
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+export function getAuthChannel(): BroadcastChannel | null {
+  if (channel !== undefined) {
+    return channel;
+  }
+  if (typeof window === "undefined" || typeof BroadcastChannel === "undefined") {
     return null;
   }
-  ensureCrossTabSync();
-  if (memorySession !== undefined) {
-    return memorySession;
-  }
   try {
-    memorySession = parseRawSession(
-      window.localStorage.getItem(SESSION_STORAGE_KEY)
-    );
+    channel = new BroadcastChannel(CHANNEL_NAME);
+    channel.addEventListener("message", (event: MessageEvent<SessionMessage>) => {
+      const message = event.data;
+      if (message?.type === "SESSION_UPDATED") {
+        applySession(message.session, message.newLogin);
+      } else if (message?.type === "SESSION_CLEARED") {
+        removeLegacySession();
+        applySession(null);
+      }
+    });
   } catch {
-    memorySession = null;
+    channel = null;
   }
-  return memorySession;
+  return channel;
 }
 
-export function setStoredSession(tokens: AuthTokensResponse): StoredSession {
-  const ttlSeconds =
-    typeof tokens.expires_in === "number" && tokens.expires_in > 0
-      ? tokens.expires_in
-      : 900;
-  const next: StoredSession = {
+export function getSession() {
+  return session;
+}
+
+export function getSessionScope(): number {
+  return sessionScope;
+}
+
+export function setSession(tokens: AuthTokensResponse, newLogin = false): Session {
+  const next = {
     accessToken: tokens.access_token,
-    refreshToken: tokens.refresh_token,
-    expiresAt: Date.now() + ttlSeconds * 1000,
+    expiresAt: Date.now() + tokens.expires_in * 1000,
     user: tokens.user,
   };
-  memorySession = next;
-  if (typeof window !== "undefined") {
-    ensureCrossTabSync();
-    try {
-      window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Mantiene sesión en memoria si el almacenamiento privado bloquea escritura
-    }
-  }
-  notifySessionListeners(next);
+  applySession(next, newLogin);
+  getAuthChannel()?.postMessage({ type: "SESSION_UPDATED", session: next, newLogin });
   return next;
 }
 
-export function updateStoredUser(user: UserProfile): void {
-  const current = getStoredSession();
-  if (!current) {
-    return;
-  }
-  const next: StoredSession = {
-    ...current,
-    user,
-  };
-  memorySession = next;
-  if (typeof window !== "undefined") {
-    try {
-      window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Ignorado de forma segura
-    }
-  }
-  notifySessionListeners(next);
-}
-
-export function clearStoredSession(): void {
-  const hadSession = memorySession !== null;
-  memorySession = null;
-  if (typeof window !== "undefined") {
-    try {
-      window.localStorage.removeItem(SESSION_STORAGE_KEY);
-    } catch {
-      // Ignorado de forma segura
-    }
-  }
-  if (hadSession) {
-    notifySessionListeners(null);
+export function updateSessionUser(user: AuthUser): void {
+  if (session?.user.id === user.id) {
+    applySession({ ...session, user });
   }
 }
 
-export function subscribeSessionChange(listener: SessionListener): () => void {
-  ensureCrossTabSync();
+export function clearSession(): void {
+  removeLegacySession();
+  applySession(null);
+  getAuthChannel()?.postMessage({ type: "SESSION_CLEARED" });
+}
+
+export function subscribeSessionChange(listener: () => void): () => void {
+  getAuthChannel();
   listeners.add(listener);
   return () => {
     listeners.delete(listener);

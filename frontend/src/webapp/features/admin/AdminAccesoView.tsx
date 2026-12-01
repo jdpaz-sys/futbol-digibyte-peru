@@ -5,24 +5,24 @@ import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { SITE_CONFIG } from "@/shared/site-config";
-import { getAdminMetricas, listAdminPlanes } from "@/webapp/api/admin";
-import { login, logout } from "@/webapp/api/auth";
+import { login } from "@/webapp/api/auth";
 import { AdminEntryLoader } from "@/webapp/features/auth/AdminEntryLoader";
 import { useAuth } from "@/webapp/features/auth/AuthContext";
+import { useSubmitLock } from "@/webapp/hooks/useSubmitLock";
 import { ApiClientError, isAbortError } from "@/webapp/types/api";
 
 export function AdminAccesoView() {
-  const { user, status, applySession } = useAuth();
+  const { user, status } = useAuth();
   const router = useRouter();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [enteringAdmin, setEnteringAdmin] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isRateLimited, setIsRateLimited] = useState(false);
 
+  const acquireSubmit = useSubmitLock();
   const submitAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -37,18 +37,12 @@ export function AdminAccesoView() {
     }
   }, [status, user, router]);
 
-  if (
-    enteringAdmin ||
-    (status === "authenticated" && user?.rol === "SUPER_ADMIN")
-  ) {
+  if (status === "loading" || (status === "authenticated" && user?.rol === "SUPER_ADMIN")) {
     return <AdminEntryLoader label="Sincronizando panel administrativo..." />;
   }
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (submitting) {
-      return;
-    }
 
     const cleanEmail = email.trim();
     if (!cleanEmail || !password) {
@@ -57,7 +51,10 @@ export function AdminAccesoView() {
       return;
     }
 
-    submitAbortRef.current?.abort();
+    const releaseSubmit = acquireSubmit();
+    if (!releaseSubmit) {
+      return;
+    }
     const controller = new AbortController();
     submitAbortRef.current = controller;
 
@@ -66,42 +63,11 @@ export function AdminAccesoView() {
     setIsRateLimited(false);
 
     try {
-      const tokens = await login(
-        { email: cleanEmail, password },
-        { signal: controller.signal, persistSession: false }
-      );
-
-      if (controller.signal.aborted) {
-        return;
-      }
-
-      if (tokens.user.rol !== "SUPER_ADMIN") {
-        await logout(tokens.refresh_token);
-        if (!controller.signal.aborted) {
-          setErrorMessage("Credenciales inválidas");
-          setSubmitting(false);
-        }
-        return;
-      }
-
-      applySession(tokens);
-      setEnteringAdmin(true);
-
-      await Promise.allSettled([
-        getAdminMetricas(controller.signal),
-        listAdminPlanes(undefined, controller.signal),
-      ]);
-
-      if (!controller.signal.aborted) {
-        router.replace("/admin");
-      }
+      await login({ email: cleanEmail, password }, "SUPER_ADMIN", controller.signal);
     } catch (err: unknown) {
       if (controller.signal.aborted || isAbortError(err)) {
         return;
       }
-
-      setEnteringAdmin(false);
-      setSubmitting(false);
 
       if (err instanceof ApiClientError) {
         if (err.status === 429 || err.code === "RATE_LIMIT_EXCEEDED") {
@@ -133,6 +99,11 @@ export function AdminAccesoView() {
       }
 
       setErrorMessage("No se pudo verificar el acceso. Revisa tu conexión.");
+    } finally {
+      releaseSubmit();
+      if (!controller.signal.aborted) {
+        setSubmitting(false);
+      }
     }
   };
 

@@ -24,6 +24,9 @@ function getRoleBadgeLabel(rol: string | undefined): string {
   if (rol === "DUENO") {
     return "Panel Dueño";
   }
+  if (rol === "RECEPCIONISTA") {
+    return "Recepcionista";
+  }
   if (rol === "JUGADOR") {
     return "Jugador";
   }

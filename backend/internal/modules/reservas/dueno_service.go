@@ -377,7 +377,7 @@ func (s *Service) MarkNoShow(ctx context.Context, complejoID, reservaID, duenoUs
 	return detail, nil
 }
 
-// CancelReservaJugador cancela una reserva del jugador respetando ventana RN-13 y reembolso RN-14.
+// CancelReservaJugador cancela una reserva del jugador respetando la ventana RN-13.
 func (s *Service) cancelReservaJugador(ctx context.Context, jugadorID, reservaID uuid.UUID, req CancelarReservaRequest, aviso bool) (JugadorReservaDetail, error) {
 	motivo := strings.TrimSpace(req.Motivo)
 	if utf8.RuneCountInString(motivo) > 500 {
@@ -421,33 +421,6 @@ func (s *Service) CancelReservaDueno(ctx context.Context, complejoID, reservaID,
 			Tipo:       NotifReservaCancelada,
 			Titulo:     "Reserva cancelada por el complejo",
 			Mensaje:    fmt.Sprintf("Tu reserva fue cancelada por el complejo. Motivo: %s", motivo),
-		})
-	}
-	return detail, nil
-}
-
-// MarkReembolsoResuelto registra que el complejo resolvió directamente un reembolso pendiente (RN-14).
-func (s *Service) MarkReembolsoResuelto(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, req ReembolsoResueltoRequest) (DuenoReservaDetail, error) {
-	motivo := strings.TrimSpace(req.Motivo)
-	if utf8.RuneCountInString(motivo) > 500 {
-		return DuenoReservaDetail{}, &ValidationError{
-			Message: "Datos inválidos",
-			Fields:  map[string]string{"motivo": "motivo no puede exceder 500 caracteres"},
-		}
-	}
-	detail, err := s.repo.MarkReembolsoResueltoTx(ctx, complejoID, reservaID, duenoUserID, motivo)
-	if err != nil {
-		return DuenoReservaDetail{}, err
-	}
-	if detail.JugadorID != nil {
-		cID, rID := detail.ComplejoID, detail.ID
-		s.dispatchPushAsync(ctx, PushMessage{
-			UsuarioID:  *detail.JugadorID,
-			ComplejoID: &cID,
-			ReservaID:  &rID,
-			Tipo:       NotifReembolsoResuelto,
-			Titulo:     "Reembolso resuelto",
-			Mensaje:    "El complejo registró como resuelto el reembolso directo de tu reserva.",
 		})
 	}
 	return detail, nil

@@ -3,7 +3,6 @@ package complejos
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,8 +22,6 @@ import (
 	"github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/db"
 	apphttp "github.com/jdpaz-sys/futbol-digibyte-peru/backend/internal/http"
 )
-
-const testAESKeyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 // ---------- Repositorio en memoria para pruebas unitarias y de aislamiento multi-tenant ----------
 
@@ -210,13 +207,15 @@ func (m *memoryRepo) SetCanchaFoto(_ context.Context, complejoID, canchaID uuid.
 	return c, prevKey, prevURL, nil
 }
 
-func (m *memoryRepo) SetMetodoPagoQR(_ context.Context, complejoID, metodoID uuid.UUID, qrURL, qrStorageKey *string, requireWalletType bool) (MetodoPago, *string, *string, error) {
+func (m *memoryRepo) SetMetodoPagoQR(_ context.Context, complejoID, metodoID uuid.UUID, qrURL, qrStorageKey *string, requireDirectType bool) (MetodoPago, *string, *string, error) {
 	mp, ok := m.metodos[metodoID]
 	if !ok || mp.ComplejoID != complejoID {
 		return MetodoPago{}, nil, nil, ErrMetodoPagoNotFound
 	}
-	if requireWalletType && mp.Tipo != MetodoPagoYape && mp.Tipo != MetodoPagoPlin {
-		return MetodoPago{}, nil, nil, ErrMetodoPagoNoQR
+	if requireDirectType {
+		if err := validateMetodoPagoDirecto(mp.Tipo, nil, nil); err != nil {
+			return MetodoPago{}, nil, nil, err
+		}
 	}
 	prevKey, prevURL := mp.QRStorageKey, mp.QRURL
 	mp.QRURL = qrURL
@@ -591,19 +590,6 @@ func (m *memoryRepo) DeactivateMetodoPago(_ context.Context, complejoID, metodoI
 
 // ---------- Helpers de test ----------
 
-func mustNewTestCipher(t *testing.T) *db.CredentialsCipher {
-	t.Helper()
-	key, err := hex.DecodeString(testAESKeyHex)
-	if err != nil {
-		t.Fatalf("hex.DecodeString: %v", err)
-	}
-	c, err := db.NewCredentialsCipher(key)
-	if err != nil {
-		t.Fatalf("NewCredentialsCipher: %v", err)
-	}
-	return c
-}
-
 func ptrStr(s string) *string   { return &s }
 func ptrInt(v int) *int         { return &v }
 func ptrF64(v float64) *float64 { return &v }
@@ -649,7 +635,7 @@ func TestUpdateComplejoValidations(t *testing.T) {
 	repo := newMemoryRepo()
 	duenoID, complejoID := uuid.New(), uuid.New()
 	repo.seedComplejo(duenoID, complejoID, "Complejo Huacho")
-	svc := NewService(repo, mustNewTestCipher(t))
+	svc := NewService(repo)
 
 	// Referencias > 150 caracteres (UTF-8 con tildes)
 	longRef := strings.Repeat("á", 151)
@@ -692,7 +678,7 @@ func TestPublishChecklistRN03(t *testing.T) {
 	repo := newMemoryRepo()
 	duenoID, complejoID := uuid.New(), uuid.New()
 	repo.seedComplejo(duenoID, complejoID, "Sport Arena Huacho")
-	svc := NewService(repo, mustNewTestCipher(t))
+	svc := NewService(repo)
 
 	// 1. Complejo recién creado: faltan 7 requisitos (el adelanto default 50% sí es válido)
 	_, err := svc.PublishComplejo(ctx, complejoID)
@@ -787,7 +773,7 @@ func TestTarifasValidationAndOverlap(t *testing.T) {
 	repo := newMemoryRepo()
 	duenoID, complejoID := uuid.New(), uuid.New()
 	repo.seedComplejo(duenoID, complejoID, "Canchas Norte")
-	svc := NewService(repo, mustNewTestCipher(t))
+	svc := NewService(repo)
 
 	// Franja inválida: inicio >= fin y precio <= 0
 	_, err := svc.CreateTarifa(ctx, complejoID, CreateTarifaRequest{
@@ -833,65 +819,66 @@ func TestTarifasValidationAndOverlap(t *testing.T) {
 	}
 }
 
-func TestMetodosPagoAES256GCMEncryptionAndNoLeak(t *testing.T) {
+func TestMetodosPagoSoloDirectos(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
 	duenoID, complejoID := uuid.New(), uuid.New()
-	repo.seedComplejo(duenoID, complejoID, "Arena Culqi")
+	repo.seedComplejo(duenoID, complejoID, "Complejo")
+	svc := NewService(repo)
+	handler := NewHandler(svc, nil)
+	router := apphttp.NewRouter(apphttp.RouterConfig{
+		TokenParser: func(string) (apphttp.AuthUser, error) {
+			return apphttp.AuthUser{UserID: duenoID, Rol: apphttp.RoleDueno, ComplejoID: &complejoID}, nil
+		},
+		TenantChecker: func(_ context.Context, userID, tenantID uuid.UUID) (bool, error) {
+			return userID == duenoID && tenantID == complejoID, nil
+		},
+		MountDueno: handler.RegisterDuenoRoutes,
+	})
+	const base = "/api/v1/dueno/metodos-pago"
+	send := func(method, path, body string, status int, code string) {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer dueno")
+		req.Header.Set("Content-Type", "application/json")
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if res.Code != status {
+			t.Fatalf("%s %s: estado %d, esperado %d: %s", method, path, res.Code, status, res.Body)
+		}
+		if code != "" {
+			var envelope apphttp.ErrorResponse
+			if err := json.Unmarshal(res.Body.Bytes(), &envelope); err != nil || envelope.Error.Code != code {
+				t.Fatalf("código esperado %s: %s", code, res.Body)
+			}
+		}
+	}
 
-	cipherObj := mustNewTestCipher(t)
-	svc := NewService(repo, cipherObj)
-
-	secretValue := "sk_test_super_secreto_culqi_98765"
-	metodo, err := svc.CreateMetodoPago(ctx, complejoID, CreateMetodoPagoRequest{
-		Tipo:         "culqi",
-		Etiqueta:     ptrStr("Culqi Tarjetas"),
-		LlavePublica: ptrStr("pk_test_123456"),
-		Credenciales: json.RawMessage(`{"secret_key":"` + secretValue + `"}`),
+	for _, tipo := range []string{"culqi", "MERCADOPAGO", "PASARELA_EXTERNA"} {
+		send(http.MethodPost, base, `{"tipo":"`+tipo+`","llave_publica":"publica","credenciales":{"clave":"valor"}}`,
+			http.StatusUnprocessableEntity, "METODO_PAGO_NO_DIRECTO")
+		legacy, err := repo.CreateMetodoPago(ctx, SaveMetodoPagoParams{ComplejoID: complejoID, Tipo: strings.ToUpper(tipo)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		send(http.MethodPatch, base+"/"+legacy.ID.String(), `{"activo":true}`,
+			http.StatusUnprocessableEntity, "METODO_PAGO_NO_DIRECTO")
+	}
+	for _, tipo := range []string{"YAPE", "PLIN", "TRANSFERENCIA"} {
+		send(http.MethodPost, base, `{"tipo":"`+tipo+`","titular":"Complejo","entidad_financiera":"Banco","qr_url":"/qr.png"}`,
+			http.StatusCreated, "")
+	}
+	directo, err := svc.CreateMetodoPago(ctx, complejoID, CreateMetodoPagoRequest{
+		Tipo: MetodoPagoYape, Titular: ptrStr("Complejo"), NumeroDestino: ptrStr("987654321"),
 	})
 	if err != nil {
-		t.Fatalf("CreateMetodoPago CULQI falló: %v", err)
+		t.Fatal(err)
 	}
-
-	if !metodo.TieneCredenciales {
-		t.Fatal("esperado tiene_credenciales=true")
+	path := base + "/" + directo.ID.String()
+	for _, body := range []string{`{"tipo":"MERCADOPAGO"}`, `{"credenciales":{"clave":"valor"}}`, `{"llave_publica":"publica"}`} {
+		send(http.MethodPatch, path, body, http.StatusUnprocessableEntity, "METODO_PAGO_NO_DIRECTO")
 	}
-
-	// Verificar que el JSON serializado jamás expone credenciales ni campos secretos
-	encoded, err := json.Marshal(metodo)
-	if err != nil {
-		t.Fatalf("json.Marshal falló: %v", err)
-	}
-	if strings.Contains(string(encoded), secretValue) || strings.Contains(string(encoded), "credenciales_cifradas") {
-		t.Fatalf("la respuesta JSON filtró credenciales sensibles: %s", string(encoded))
-	}
-
-	// Verificar que los bytes guardados están realmente cifrados con AES-256-GCM y son descifrables
-	storedCiphertext := repo.rawCreds[metodo.ID]
-	if len(storedCiphertext) == 0 {
-		t.Fatal("no se almacenaron bytes cifrados")
-	}
-	if bytes.Contains(storedCiphertext, []byte(secretValue)) {
-		t.Fatal("los bytes almacenados contienen el secreto en texto plano")
-	}
-	decrypted, err := cipherObj.Decrypt(storedCiphertext)
-	if err != nil {
-		t.Fatalf("Decrypt de bytes almacenados falló: %v", err)
-	}
-	if !strings.Contains(string(decrypted), secretValue) {
-		t.Fatalf("credenciales descifradas = %s, no contienen %s", string(decrypted), secretValue)
-	}
-
-	// PATCH sin enviar credenciales debe conservar las credenciales cifradas existentes
-	updated, err := svc.UpdateMetodoPago(ctx, complejoID, metodo.ID, UpdateMetodoPagoRequest{
-		Etiqueta: ptrStr("Culqi Actualizado"),
-	})
-	if err != nil {
-		t.Fatalf("UpdateMetodoPago sin credenciales falló: %v", err)
-	}
-	if !updated.TieneCredenciales || !bytes.Equal(repo.rawCreds[metodo.ID], storedCiphertext) {
-		t.Fatal("PATCH sin credenciales alteró o borró credenciales_cifradas existentes")
-	}
+	send(http.MethodPatch, path, `{"etiqueta":"Cobros de cancha"}`, http.StatusOK, "")
 }
 
 func TestMultiTenantIsolationBetweenTwoOwners(t *testing.T) {
@@ -901,8 +888,7 @@ func TestMultiTenantIsolationBetweenTwoOwners(t *testing.T) {
 	repo.seedComplejo(ownerA, complejoA, "Complejo Alfa")
 	repo.seedComplejo(ownerB, complejoB, "Complejo Beta")
 
-	cipherObj := mustNewTestCipher(t)
-	svc := NewService(repo, cipherObj)
+	svc := NewService(repo)
 	handler := NewHandler(svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	tokenParser := func(token string) (apphttp.AuthUser, error) {
@@ -1057,7 +1043,7 @@ func TestHorariosCuponesAndTransferenciaValidations(t *testing.T) {
 	repo := newMemoryRepo()
 	duenoID, complejoID := uuid.New(), uuid.New()
 	repo.seedComplejo(duenoID, complejoID, "Complejo Validaciones")
-	svc := NewService(repo, mustNewTestCipher(t))
+	svc := NewService(repo)
 
 	// Horarios: menos de 7 días -> ValidationError
 	_, err := svc.UpsertHorarios(ctx, complejoID, UpsertHorariosRequest{
@@ -1105,13 +1091,12 @@ func TestHorariosCuponesAndTransferenciaValidations(t *testing.T) {
 		t.Fatalf("cupón duplicado debía devolver ErrCuponCodeAlreadyExists, obtenido: %v", err)
 	}
 
-	// Método TRANSFERENCIA requiere banco + cuenta + titular y rechaza credenciales de pasarela
+	// Método TRANSFERENCIA requiere banco, titular y una cuenta o QR.
 	if _, err := svc.CreateMetodoPago(ctx, complejoID, CreateMetodoPagoRequest{
-		Tipo:         "TRANSFERENCIA",
-		Titular:      ptrStr("Complejo SAC"),
-		Credenciales: json.RawMessage(`{"secret_key":"nope"}`),
-	}); !errors.As(err, &valErr) || valErr.Fields["entidad_financiera"] == "" || valErr.Fields["numero_destino"] == "" || valErr.Fields["credenciales"] == "" {
-		t.Fatalf("TRANSFERENCIA inválida debía reportar banco, cuenta y credenciales, obtenido: %v", err)
+		Tipo:    "TRANSFERENCIA",
+		Titular: ptrStr("Complejo SAC"),
+	}); !errors.As(err, &valErr) || valErr.Fields["entidad_financiera"] == "" || valErr.Fields["numero_destino"] == "" {
+		t.Fatalf("TRANSFERENCIA inválida debía reportar banco y cuenta, obtenido: %v", err)
 	}
 
 	transfer, err := svc.CreateMetodoPago(ctx, complejoID, CreateMetodoPagoRequest{
@@ -1178,7 +1163,7 @@ func TestMultimediaEndpointsPublicSecurityAndCacheInvalidation(t *testing.T) {
 	inv := &spyCacheInvalidator{}
 	silentLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	svc := NewService(repo, mustNewTestCipher(t)).
+	svc := NewService(repo).
 		WithStorage(tmpStorage).
 		WithPublicCacheInvalidator(inv).
 		WithLogger(silentLogger)
@@ -1350,7 +1335,7 @@ func TestMultimediaEndpointsPublicSecurityAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("DELETE cancha foto status=%d", recDelCancha.Code)
 	}
 
-	// 6. QR de método de pago: permitido en YAPE, rechazado en TRANSFERENCIA
+	// 6. QR de método de pago: permitido en YAPE y TRANSFERENCIA
 	yape, err := svc.CreateMetodoPago(ctx, complejoID, CreateMetodoPagoRequest{
 		Tipo:          "YAPE",
 		Titular:       ptrStr("Complejo SAC"),
@@ -1369,12 +1354,12 @@ func TestMultimediaEndpointsPublicSecurityAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("CreateMetodoPago TRANSFERENCIA falló: %v", err)
 	}
 
-	reqBadQR := buildMultipartImageRequest(t, http.MethodPost, "/api/v1/dueno/metodos-pago/"+transfer.ID.String()+"/qr", "archivo", "qr.png", pngBytes, nil)
-	reqBadQR.Header.Set("Authorization", "Bearer tok-dueno")
-	recBadQR := httptest.NewRecorder()
-	router.ServeHTTP(recBadQR, reqBadQR)
-	if recBadQR.Code != http.StatusBadRequest {
-		t.Fatalf("QR en TRANSFERENCIA debía fallar con 400, obtuvo %d", recBadQR.Code)
+	reqTransferQR := buildMultipartImageRequest(t, http.MethodPost, "/api/v1/dueno/metodos-pago/"+transfer.ID.String()+"/qr", "archivo", "qr.png", pngBytes, nil)
+	reqTransferQR.Header.Set("Authorization", "Bearer tok-dueno")
+	recTransferQR := httptest.NewRecorder()
+	router.ServeHTTP(recTransferQR, reqTransferQR)
+	if recTransferQR.Code != http.StatusOK {
+		t.Fatalf("QR en TRANSFERENCIA debía devolver 200, obtuvo %d", recTransferQR.Code)
 	}
 
 	reqQR := buildMultipartImageRequest(t, http.MethodPost, "/api/v1/dueno/metodos-pago/"+yape.ID.String()+"/qr", "archivo", "qr.png", pngBytes, nil)
@@ -1449,7 +1434,7 @@ func TestRecepcionistaCatalogoOperativo(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h := NewHandler(NewService(repo, nil), nil)
+	h := NewHandler(NewService(repo), nil)
 	mux := apphttp.NewRouter(apphttp.RouterConfig{
 		TokenParser:        func(string) (apphttp.AuthUser, error) { return actor, nil },
 		MountRecepcionista: h.RegisterRecepcionistaRoutes, MountDueno: h.RegisterDuenoRoutes,

@@ -118,7 +118,7 @@ func TestGetResumenDefault30DaysAmericaLima(t *testing.T) {
 	if res.Finanzas.AdelantosCobrados != 275.50 || res.Finanzas.SaldosCobrados != 150.00 {
 		t.Fatalf("adelantos/saldos incorrectos: %+v", res.Finanzas)
 	}
-	if res.Finanzas.SaldosPendientesPorCobrar != 180.25 || res.Finanzas.ReembolsosPendientesCount != 2 {
+	if res.Finanzas.SaldosPendientesPorCobrar != 180.25 || res.Finanzas.ReembolsosPendientesCount != 0 {
 		t.Fatalf("saldos pendientes / reembolsos incorrectos: %+v", res.Finanzas)
 	}
 

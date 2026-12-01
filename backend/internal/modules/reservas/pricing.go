@@ -248,8 +248,8 @@ func CalculatePricing(
 		return PricingResult{}, err
 	}
 
-	if !inicio.After(now) {
-		return PricingResult{}, ErrSlotEnPasado
+	if err := validateMargenAnticipacion(inicio, now, complejo.MargenAnticipacionMin); err != nil {
+		return PricingResult{}, err
 	}
 
 	if err := ValidateSlotWindow(horario, complejo.UnidadReservaMin, startMin, endMin); err != nil {
@@ -509,22 +509,18 @@ func CalculateExternaPricing(
 
 // ReprogramPricingResult agrupa los montos recalculados tras reprogramar una reserva (Decisión 4).
 type ReprogramPricingResult struct {
-	Inicio             time.Time
-	Fin                time.Time
-	DuracionMin        int
-	PrecioBase         float64
-	MontoDescuento     float64
-	MontoTotal         float64
-	MontoAdelanto      float64
-	SaldoPendiente     float64
-	ReembolsoPendiente bool
-	ExcedenteReembolso float64
+	Inicio         time.Time
+	Fin            time.Time
+	DuracionMin    int
+	PrecioBase     float64
+	MontoDescuento float64
+	MontoTotal     float64
+	MontoAdelanto  float64
+	SaldoPendiente float64
 }
 
 // CalculateReprogramPricing recalcula la tarifa para el nuevo rango/cancha conservando el adelanto
-// pagado y recalculando saldo_pendiente. Si el nuevo monto_total es menor al adelanto pagado,
-// fija saldo_pendiente = 0, ajusta monto_adelanto al nuevo total (respetando el check SQL
-// monto_adelanto <= monto_total), activa reembolso_pendiente = true y expone ExcedenteReembolso.
+// pagado hasta el nuevo total y recalculando saldo_pendiente.
 func CalculateReprogramPricing(
 	complejo ComplejoContext,
 	targetCanchaID uuid.UUID,
@@ -533,7 +529,6 @@ func CalculateReprogramPricing(
 	nuevoInicio, nuevoFin time.Time,
 	cupon *CuponRecord,
 	adelantoPagado float64,
-	reembolsoPrevio bool,
 	now time.Time,
 ) (ReprogramPricingResult, error) {
 	dayStart, _, startMin, endMin, err := ExtractRangeMinutesLima(nuevoInicio, nuevoFin)
@@ -587,35 +582,26 @@ func CalculateReprogramPricing(
 		oldAdelantoCents = 0
 	}
 
-	var (
-		newAdelantoCents   int64
-		newSaldoCents      int64
-		excedenteCents     int64
-		reembolsoPendiente = reembolsoPrevio
-	)
-
-	if newTotalCents >= oldAdelantoCents {
-		newAdelantoCents = oldAdelantoCents
-		newSaldoCents = newTotalCents - oldAdelantoCents
-	} else {
-		newAdelantoCents = newTotalCents
-		newSaldoCents = 0
-		reembolsoPendiente = true
-		excedenteCents = oldAdelantoCents - newTotalCents
-	}
+	newAdelantoCents := min(newTotalCents, oldAdelantoCents)
+	newSaldoCents := newTotalCents - newAdelantoCents
 
 	return ReprogramPricingResult{
-		Inicio:             dayStart.Add(time.Duration(startMin) * time.Minute),
-		Fin:                dayStart.Add(time.Duration(endMin) * time.Minute),
-		DuracionMin:        endMin - startMin,
-		PrecioBase:         fromCents(precioBaseCents),
-		MontoDescuento:     fromCents(descuentoCents),
-		MontoTotal:         fromCents(newTotalCents),
-		MontoAdelanto:      fromCents(newAdelantoCents),
-		SaldoPendiente:     fromCents(newSaldoCents),
-		ReembolsoPendiente: reembolsoPendiente,
-		ExcedenteReembolso: fromCents(excedenteCents),
+		Inicio:         dayStart.Add(time.Duration(startMin) * time.Minute),
+		Fin:            dayStart.Add(time.Duration(endMin) * time.Minute),
+		DuracionMin:    endMin - startMin,
+		PrecioBase:     fromCents(precioBaseCents),
+		MontoDescuento: fromCents(descuentoCents),
+		MontoTotal:     fromCents(newTotalCents),
+		MontoAdelanto:  fromCents(newAdelantoCents),
+		SaldoPendiente: fromCents(newSaldoCents),
 	}, nil
+}
+
+func validateMargenAnticipacion(inicio, dbNow time.Time, margenMin int) error {
+	if inicio.Before(dbNow.Add(time.Duration(margenMin) * time.Minute)) {
+		return ErrMargenAnticipacion
+	}
+	return nil
 }
 
 // ValidateCancellationWindow valida RN-13: now <= inicio - horasMinCancelacion.

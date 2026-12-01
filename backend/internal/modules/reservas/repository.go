@@ -56,13 +56,13 @@ type Store interface {
 	RechazarComprobanteTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, motivo string) (DuenoReservaDetail, error)
 	CreateExternaTx(ctx context.Context, in CreateExternaTxInput) (DuenoReservaDetail, error)
 	CreateBloqueoTx(ctx context.Context, in CreateBloqueoTxInput) (DuenoReservaDetail, error)
+	GetDuenoReservaDetail(ctx context.Context, complejoID, reservaID uuid.UUID) (DuenoReservaDetail, error)
 	GetDuenoReservaByQR(ctx context.Context, complejoID uuid.UUID, codigoQR string) (DuenoReservaDetail, error)
 	CheckinReservaTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, metodoPagoSaldo string) (DuenoReservaDetail, error)
 	MarkNoShowTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, motivo string) (DuenoReservaDetail, error)
 	CancelReservaJugadorTx(ctx context.Context, jugadorID, reservaID uuid.UUID, motivo string) (JugadorReservaDetail, error)
 	AvisarNoAsistenciaTx(context.Context, uuid.UUID, uuid.UUID, string) (JugadorReservaDetail, error)
 	CancelReservaDuenoTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, motivo string) (DuenoReservaDetail, error)
-	MarkReembolsoResueltoTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, motivo string) (DuenoReservaDetail, error)
 	ReprogramarJugadorTx(ctx context.Context, in ReprogramarTxInput) (JugadorReservaDetail, error)
 	ReprogramarDuenoTx(ctx context.Context, in ReprogramarTxInput) (DuenoReservaDetail, error)
 
@@ -92,41 +92,7 @@ func NewRepository(pool *pgxpool.Pool) *PostgresRepository {
 }
 
 func (r *PostgresRepository) GetComplejoBySlug(ctx context.Context, slug string) (ComplejoContext, error) {
-	const query = `
-		SELECT
-			id, dueno_id, slug, nombre, publicado,
-			unidad_reserva_min, hold_duracion_min,
-			modalidad_pago, exigir_adelanto_si_4_faltas, tipo_adelanto, valor_adelanto::float8,
-			horas_min_cancelacion, terminos_reserva,
-			estado_suscripcion, suscripcion_vence_at
-		FROM complejos
-		WHERE slug = $1 AND publicado = true`
-
-	var c ComplejoContext
-	err := r.pool.QueryRow(ctx, query, slug).Scan(
-		&c.ID,
-		&c.DuenoID,
-		&c.Slug,
-		&c.Nombre,
-		&c.Publicado,
-		&c.UnidadReservaMin,
-		&c.HoldDuracionMin,
-		&c.ModalidadPago,
-		&c.ExigirAdelantoSi4Faltas,
-		&c.TipoAdelanto,
-		&c.ValorAdelanto,
-		&c.HorasMinCancelacion,
-		&c.TerminosReserva,
-		&c.EstadoSuscripcion,
-		&c.SuscripcionVenceAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ComplejoContext{}, ErrComplejoNotFound
-		}
-		return ComplejoContext{}, fmt.Errorf("error consultando complejo por slug: %w", err)
-	}
-	return c, nil
+	return getComplejoContext(ctx, r.pool, `slug = $1 AND publicado = true`, slug)
 }
 
 func (r *PostgresRepository) GetActiveCancha(ctx context.Context, complejoID, canchaID uuid.UUID) (CanchaInfo, error) {
@@ -189,15 +155,11 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 		_ = tx.Rollback(ctx)
 	}()
 
-	var dbNow time.Time
-	if err := tx.QueryRow(ctx, `SELECT NOW()`).Scan(&dbNow); err != nil {
-		return CreateHoldTxOutput{}, fmt.Errorf("error obteniendo hora del servidor: %w", err)
-	}
-
-	complejo, err := getComplejoByID(ctx, tx, in.ComplejoID)
+	complejo, err := getComplejoContext(ctx, tx, `id = $1 AND publicado = true`, in.ComplejoID)
 	if err != nil {
 		return CreateHoldTxOutput{}, err
 	}
+	dbNow := complejo.DBNow
 	if !isSuscripcionVigente(complejo, dbNow) {
 		return CreateHoldTxOutput{}, ErrComplejoNoDisponible
 	}
@@ -463,7 +425,7 @@ func playerRequiresDeposit(ctx context.Context, q dbQuerier, jugadorID, complejo
 // antes de escribir archivos en Storage para evitar archivos huérfanos por peticiones inválidas.
 func (r *PostgresRepository) PrecheckUploadComprobante(ctx context.Context, reservaID, jugadorID, metodoPagoID uuid.UUID) (uuid.UUID, error) {
 	const reservaSQL = `
-		SELECT complejo_id, jugador_id, estado, hold_expira_at, NOW()
+		SELECT complejo_id, jugador_id, estado, hold_expira_at, monto_adelanto::float8, NOW()
 		FROM reservas
 		WHERE id = $1`
 
@@ -472,10 +434,11 @@ func (r *PostgresRepository) PrecheckUploadComprobante(ctx context.Context, rese
 		ownerID      *uuid.UUID
 		estado       string
 		holdExpiraAt *time.Time
+		adelanto     float64
 		dbNow        time.Time
 	)
 	if err := r.pool.QueryRow(ctx, reservaSQL, reservaID).Scan(
-		&complejoID, &ownerID, &estado, &holdExpiraAt, &dbNow,
+		&complejoID, &ownerID, &estado, &holdExpiraAt, &adelanto, &dbNow,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return uuid.Nil, ErrReservaNotFound
@@ -486,7 +449,7 @@ func (r *PostgresRepository) PrecheckUploadComprobante(ctx context.Context, rese
 	if ownerID == nil || *ownerID != jugadorID {
 		return uuid.Nil, ErrReservaForbidden
 	}
-	if err := validateHoldAcceptsComprobante(estado, holdExpiraAt, dbNow); err != nil {
+	if err := validateHoldAcceptsComprobante(estado, holdExpiraAt, adelanto, dbNow); err != nil {
 		return uuid.Nil, err
 	}
 
@@ -564,7 +527,7 @@ func (r *PostgresRepository) RegisterComprobanteTx(ctx context.Context, params R
 	if ownerID == nil || *ownerID != params.JugadorID {
 		return UploadComprobanteResponse{}, ErrReservaForbidden
 	}
-	if err := validateHoldAcceptsComprobante(estado, holdExpiraAt, dbNow); err != nil {
+	if err := validateHoldAcceptsComprobante(estado, holdExpiraAt, adelanto, dbNow); err != nil {
 		return UploadComprobanteResponse{}, err
 	}
 
@@ -1212,19 +1175,19 @@ func applyHoldExpirationsTx(ctx context.Context, tx pgx.Tx, expiredRows []staleH
 	return nil
 }
 
-func getComplejoByID(ctx context.Context, q dbQuerier, complejoID uuid.UUID) (ComplejoContext, error) {
-	const query = `
+func getComplejoContext(ctx context.Context, q dbQuerier, where string, key any) (ComplejoContext, error) {
+	query := `
 		SELECT
 			id, dueno_id, slug, nombre, publicado,
-			unidad_reserva_min, hold_duracion_min,
+			unidad_reserva_min, hold_duracion_min, margen_anticipacion_min,
 			modalidad_pago, exigir_adelanto_si_4_faltas, tipo_adelanto, valor_adelanto::float8,
 			horas_min_cancelacion, terminos_reserva,
-			estado_suscripcion, suscripcion_vence_at
+			estado_suscripcion, suscripcion_vence_at, NOW()
 		FROM complejos
-		WHERE id = $1 AND publicado = true`
+		WHERE ` + where
 
 	var c ComplejoContext
-	err := q.QueryRow(ctx, query, complejoID).Scan(
+	err := q.QueryRow(ctx, query, key).Scan(
 		&c.ID,
 		&c.DuenoID,
 		&c.Slug,
@@ -1232,6 +1195,7 @@ func getComplejoByID(ctx context.Context, q dbQuerier, complejoID uuid.UUID) (Co
 		&c.Publicado,
 		&c.UnidadReservaMin,
 		&c.HoldDuracionMin,
+		&c.MargenAnticipacionMin,
 		&c.ModalidadPago,
 		&c.ExigirAdelantoSi4Faltas,
 		&c.TipoAdelanto,
@@ -1240,6 +1204,7 @@ func getComplejoByID(ctx context.Context, q dbQuerier, complejoID uuid.UUID) (Co
 		&c.TerminosReserva,
 		&c.EstadoSuscripcion,
 		&c.SuscripcionVenceAt,
+		&c.DBNow,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1496,11 +1461,11 @@ func listComprobantesByReserva(ctx context.Context, q dbQuerier, reservaID uuid.
 	return out, nil
 }
 
-func validateHoldAcceptsComprobante(estado string, holdExpiraAt *time.Time, now time.Time) error {
+func validateHoldAcceptsComprobante(estado string, holdExpiraAt *time.Time, adelanto float64, now time.Time) error {
 	if estado == EstadoExpirada {
 		return ErrHoldExpired
 	}
-	if estado != EstadoPendientePago {
+	if estado != EstadoPendientePago || toCents(adelanto) <= 0 {
 		return ErrInvalidReservaState
 	}
 	if holdExpiraAt == nil || !holdExpiraAt.After(now) {

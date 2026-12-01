@@ -53,8 +53,8 @@ var (
 	ErrFotoNotFound           = errors.New("foto del complejo no encontrada")
 	ErrTarifaNotFound         = errors.New("tarifa por franja no encontrada")
 	ErrCuponNotFound          = errors.New("cupón no encontrado")
+	ErrMetodoPagoNoDirecto    = errors.New("solo se admiten métodos de cobro directo: YAPE, PLIN o TRANSFERENCIA")
 	ErrMetodoPagoNotFound     = errors.New("método de pago no encontrado")
-	ErrMetodoPagoNoQR         = errors.New("solo los métodos de pago YAPE o PLIN admiten código QR")
 	ErrFileTooLarge           = errors.New("la imagen excede el límite máximo de 5 MB")
 	ErrInvalidFileType        = errors.New("el archivo debe ser una imagen válida en formato JPG, PNG o WEBP")
 	ErrMediaNotFound          = errors.New("archivo multimedia no encontrado")
@@ -434,6 +434,7 @@ type CreateMetodoPagoRequest struct {
 
 // UpdateMetodoPagoRequest define los campos editables de un método de cobro propio.
 type UpdateMetodoPagoRequest struct {
+	Tipo              *string         `json:"tipo"`
 	Etiqueta          *string         `json:"etiqueta"`
 	Titular           *string         `json:"titular"`
 	EntidadFinanciera *string         `json:"entidad_financiera"`

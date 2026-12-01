@@ -100,12 +100,8 @@ func run() error {
 		WithPublicCacheInvalidator(geoCache, logger)
 	suscripcionesHandler := suscripciones.NewHandler(suscripcionesService, logger)
 
-	credentialsCipher, err := db.NewCredentialsCipher(cfg.CredentialsEncryptionKey)
-	if err != nil {
-		return err
-	}
 	complejosRepo := complejos.NewRepository(pgPool)
-	complejosService := complejos.NewService(complejosRepo, credentialsCipher).
+	complejosService := complejos.NewService(complejosRepo).
 		WithStorage(fileStorage).
 		WithPublicCacheInvalidator(geoCache).
 		WithLogger(logger)

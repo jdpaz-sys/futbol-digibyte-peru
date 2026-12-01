@@ -136,6 +136,7 @@ func (f *fakeStore) GetComplejoBySlug(_ context.Context, slug string) (ComplejoC
 	defer f.mu.Unlock()
 	for _, c := range f.complejos {
 		if c.Slug == slug && c.Publicado {
+			c.DBNow = f.now
 			return c, nil
 		}
 	}
@@ -282,13 +283,20 @@ func (f *fakeStore) CreateHoldTx(_ context.Context, in CreateHoldTxInput) (Creat
 	}
 
 	reservaID := uuid.New()
-	expira := f.now.Add(time.Duration(complejo.HoldDuracionMin) * time.Minute)
+	estado := EstadoPorValidar
+	var expira time.Time
+	var holdExpiraAt *time.Time
+	if pricing.MontoAdelanto > 0 {
+		estado = EstadoPendientePago
+		expira = f.now.Add(time.Duration(complejo.HoldDuracionMin) * time.Minute)
+		holdExpiraAt = &expira
+	}
 	f.reservas[reservaID] = &fakeReservaRecord{
 		ID:             reservaID,
 		ComplejoID:     complejo.ID,
 		CanchaID:       cancha.ID,
 		JugadorID:      in.JugadorID,
-		Estado:         EstadoPendientePago,
+		Estado:         estado,
 		Inicio:         pricing.Inicio,
 		Fin:            pricing.Fin,
 		CuponID:        cuponID,
@@ -297,13 +305,13 @@ func (f *fakeStore) CreateHoldTx(_ context.Context, in CreateHoldTxInput) (Creat
 		MontoTotal:     pricing.MontoTotal,
 		MontoAdelanto:  pricing.MontoAdelanto,
 		SaldoPendiente: pricing.SaldoPendiente,
-		HoldExpiraAt:   &expira,
+		HoldExpiraAt:   holdExpiraAt,
 		CreatedAt:      f.now,
 	}
 	f.audits = append(f.audits, fakeAuditRecord{
 		ReservaID:   reservaID,
 		Accion:      AccionHoldCreado,
-		EstadoNuevo: EstadoPendientePago,
+		EstadoNuevo: estado,
 	})
 
 	return CreateHoldTxOutput{
@@ -315,7 +323,7 @@ func (f *fakeStore) CreateHoldTx(_ context.Context, in CreateHoldTxInput) (Creat
 			CanchaNombre:        cancha.Nombre,
 			JugadorID:           in.JugadorID,
 			Origen:              OrigenApp,
-			Estado:              EstadoPendientePago,
+			Estado:              estado,
 			Inicio:              pricing.Inicio,
 			Fin:                 pricing.Fin,
 			DuracionMin:         pricing.DuracionMin,
@@ -345,7 +353,7 @@ func (f *fakeStore) PrecheckUploadComprobante(_ context.Context, reservaID, juga
 	if res.JugadorID != jugadorID {
 		return uuid.Nil, ErrReservaForbidden
 	}
-	if err := validateHoldAcceptsComprobante(res.Estado, res.HoldExpiraAt, f.now); err != nil {
+	if err := validateHoldAcceptsComprobante(res.Estado, res.HoldExpiraAt, res.MontoAdelanto, f.now); err != nil {
 		return uuid.Nil, err
 	}
 	foundMetodo := false
@@ -379,8 +387,12 @@ func (f *fakeStore) RegisterComprobanteTx(_ context.Context, params RegisterComp
 	if res.JugadorID != params.JugadorID {
 		return UploadComprobanteResponse{}, ErrReservaForbidden
 	}
-	if err := validateHoldAcceptsComprobante(res.Estado, res.HoldExpiraAt, f.now); err != nil {
+	if err := validateHoldAcceptsComprobante(res.Estado, res.HoldExpiraAt, res.MontoAdelanto, f.now); err != nil {
 		return UploadComprobanteResponse{}, err
+	}
+
+	if toCents(res.MontoAdelanto) != toCents(params.MontoDeclarado) {
+		return UploadComprobanteResponse{}, ErrMontoNoConciliado
 	}
 
 	complejo := f.complejos[res.ComplejoID]
@@ -968,8 +980,8 @@ func TestCreateReservaRequiresTermsAndDetectsOverlap(t *testing.T) {
 	rec1 := httptest.NewRecorder()
 	router.ServeHTTP(rec1, req1)
 
-	if rec1.Code != http.StatusBadRequest {
-		t.Fatalf("sin aceptar términos esperado 400, obtenido %d: %s", rec1.Code, rec1.Body.String())
+	if rec1.Code != http.StatusBadRequest || len(store.reservas) != 0 {
+		t.Fatalf("sin aceptar términos se espera 400 y ninguna reserva, obtenido %d: %s", rec1.Code, rec1.Body.String())
 	}
 
 	// 2) Jugador 1 acepta términos -> 201 Created
@@ -1162,6 +1174,7 @@ func TestUploadComprobanteAndEvidenciaAccessControl(t *testing.T) {
 				return apphttp.AuthUser{}, errors.New("invalid")
 			}
 		},
+		MountDueno:         handler.RegisterDuenoRoutes,
 		MountJugador:       handler.RegisterJugadorRoutes,
 		MountAuthenticated: handler.RegisterAuthenticatedRoutes,
 	})
@@ -1210,8 +1223,44 @@ func TestUploadComprobanteAndEvidenciaAccessControl(t *testing.T) {
 		t.Fatalf("archivo >5MB esperado ErrFileTooLarge, obtenido: %v", errBig)
 	}
 
-	// 4) Subir PNG real -> 200 OK + estado POR_VALIDAR + notificación creada para dueño
 	validPNG := makeValidPNG(t)
+	assertUploadRechazado := func(id uuid.UUID, token, monto string, status int, code string) {
+		t.Helper()
+		req := buildMultipartComprobanteRequest(t, id, yapeID, "OP-RECHAZADO", monto, "voucher.png", validPNG)
+		req.Header.Set("Authorization", "Bearer "+token)
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		var envelope apphttp.ErrorResponse
+		if err := json.Unmarshal(res.Body.Bytes(), &envelope); res.Code != status || err != nil || envelope.Error.Code != code {
+			t.Fatalf("se esperaba %d %s: %d %s", status, code, res.Code, res.Body)
+		}
+	}
+	assertUploadRechazado(reservaID, "j2", "75.00", http.StatusForbidden, "FORBIDDEN")
+	assertUploadRechazado(reservaID, "j1", "74.99", http.StatusUnprocessableEntity, "MONTO_NO_CONCILIADO")
+	if store.reservas[reservaID].Estado != EstadoPendientePago {
+		t.Fatal("un monto incorrecto cambió el estado del hold")
+	}
+
+	complejo.ModalidadPago = "SIN_ADELANTO"
+	store.complejos[complejo.ID] = complejo
+	sinAdelanto, err := svc.CreateReserva(context.Background(), jugador1, CreateReservaRequest{
+		ComplejoID: complejo.ID.String(), CanchaID: cancha.ID.String(), AceptaTerminos: true,
+		Inicio: now.Add(time.Hour).Format(time.RFC3339), Fin: now.Add(2 * time.Hour).Format(time.RFC3339),
+	})
+	if err != nil || sinAdelanto.Reserva.Estado != EstadoPorValidar {
+		t.Fatalf("la reserva sin adelanto debe esperar aprobación: %+v %v", sinAdelanto.Reserva, err)
+	}
+	assertUploadRechazado(sinAdelanto.Reserva.ID, "j1", "1.00", http.StatusConflict, "INVALID_RESERVA_STATE")
+
+	aprobar := httptest.NewRequest(http.MethodPost, "/api/v1/dueno/reservas/"+sinAdelanto.Reserva.ID.String()+"/aprobar", nil)
+	aprobar.Header.Set("Authorization", "Bearer j1")
+	denied := httptest.NewRecorder()
+	router.ServeHTTP(denied, aprobar)
+	if denied.Code != http.StatusForbidden || store.reservas[sinAdelanto.Reserva.ID].Estado != EstadoPorValidar {
+		t.Fatalf("un jugador no puede confirmar la reserva: %d %s", denied.Code, denied.Body)
+	}
+
+	// 4) Subir PNG real -> 200 OK + estado POR_VALIDAR + notificación creada para dueño
 	okReq := buildMultipartComprobanteRequest(t, reservaID, yapeID, "YAPE-998877", "75.00", "yape.png", validPNG)
 	okReq.Header.Set("Authorization", "Bearer j1")
 	okRec := httptest.NewRecorder()
@@ -1229,6 +1278,7 @@ func TestUploadComprobanteAndEvidenciaAccessControl(t *testing.T) {
 	if uploadEnvelope.Data.EstadoReserva != EstadoPorValidar {
 		t.Errorf("estado_reserva = %q, esperado POR_VALIDAR", uploadEnvelope.Data.EstadoReserva)
 	}
+	assertUploadRechazado(reservaID, "j1", "75.00", http.StatusConflict, "INVALID_RESERVA_STATE")
 	if store.notifsCount != 1 {
 		t.Errorf("notifsCount = %d, esperado 1 notificación para el dueño", store.notifsCount)
 	}
@@ -1364,6 +1414,70 @@ func (f *fakeStore) PlayerRequiresDeposit(context.Context, uuid.UUID, uuid.UUID)
 	return f.forceDeposit, nil
 }
 
-func (f *fakeStore) AvisarNoAsistenciaTx(ctx context.Context, jugadorID, reservaID uuid.UUID, motivo string) (JugadorReservaDetail, error) {
-	return f.CancelReservaJugadorTx(ctx, jugadorID, reservaID, motivo)
+func TestMargenAnticipacionEnCotizacionYHold(t *testing.T) {
+	store, complejo, cancha, _, dbNow := setupBaseFixture(t)
+	complejo.MargenAnticipacionMin = 60
+	store.complejos[complejo.ID] = complejo
+	svc := NewService(store, nil, nil)
+	svc.now = func() time.Time { return dbNow.Add(-24 * time.Hour) }
+	handler := NewHandler(svc, nil, nil)
+	jugador := uuid.New()
+	router := apphttp.NewRouter(apphttp.RouterConfig{
+		TokenParser: func(string) (apphttp.AuthUser, error) {
+			return apphttp.AuthUser{UserID: jugador, Rol: apphttp.RoleJugador}, nil
+		},
+		MountJugador: handler.RegisterJugadorRoutes,
+	})
+	start := dbNow.Add(time.Hour)
+	begin, end := start.Format(time.RFC3339), start.Add(time.Hour).Format(time.RFC3339)
+	post := func(path string, data any, status int) {
+		t.Helper()
+		body, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/jugador"+path, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer jugador")
+		req.Header.Set("Content-Type", "application/json")
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if res.Code != status {
+			t.Fatalf("%s: se esperaba %d, se obtuvo %d: %s", path, status, res.Code, res.Body)
+		}
+		if status == http.StatusUnprocessableEntity {
+			var envelope apphttp.ErrorResponse
+			if err := json.Unmarshal(res.Body.Bytes(), &envelope); err != nil || envelope.Error.Code != "MARGEN_ANTICIPACION_INSUFICIENTE" {
+				t.Fatalf("error de margen esperado: %s", res.Body)
+			}
+		}
+	}
+	quote := CotizarRequest{CanchaID: cancha.ID.String(), Inicio: begin, Fin: end}
+	hold := CreateReservaRequest{ComplejoID: complejo.ID.String(), CanchaID: cancha.ID.String(), Inicio: begin, Fin: end, AceptaTerminos: true}
+	quotePath := "/complejos/" + complejo.Slug + "/cotizar"
+
+	store.now = dbNow.Add(time.Nanosecond)
+	post(quotePath, quote, http.StatusUnprocessableEntity)
+	post("/reservas", hold, http.StatusUnprocessableEntity)
+
+	externa, err := svc.CreateExterna(context.Background(), complejo.ID, complejo.DuenoID, CreateExternaRequest{
+		CanchaID: cancha.ID.String(), Inicio: begin, Fin: end, ClienteExternoNombre: "Cliente",
+	})
+	if err != nil || externa.Origen != OrigenExterna {
+		t.Fatalf("externa dentro del margen: %+v %v", externa, err)
+	}
+	// El bloqueo de mantenimiento puede empezar durante el tramo en curso.
+	store.now = dbNow.Add(time.Minute)
+	bloqueo, err := svc.CreateBloqueo(context.Background(), complejo.ID, complejo.DuenoID, CreateBloqueoRequest{
+		CanchaID: cancha.ID.String(), Inicio: dbNow.Format(time.RFC3339), Fin: begin, MotivoBloqueo: "Mantenimiento",
+	})
+	if err != nil || bloqueo.Origen != OrigenBloqueoMantenimiento {
+		t.Fatalf("bloqueo dentro del margen: %+v %v", bloqueo, err)
+	}
+
+	if _, err := svc.CancelReservaDueno(context.Background(), complejo.ID, externa.ID, complejo.DuenoID, CancelarReservaRequest{Motivo: "Prueba"}); err != nil {
+		t.Fatal(err)
+	}
+	store.now = dbNow
+	post(quotePath, quote, http.StatusOK)
+	post("/reservas", hold, http.StatusCreated)
 }

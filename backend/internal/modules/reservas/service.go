@@ -216,7 +216,7 @@ func (s *Service) Cotizar(ctx context.Context, rawSlug string, req CotizarReques
 		return CotizacionResponse{}, err
 	}
 
-	now := s.now()
+	now := complejo.DBNow
 	if !isSuscripcionVigente(complejo, now) {
 		return CotizacionResponse{}, ErrComplejoNoDisponible
 	}

@@ -3,8 +3,6 @@ package complejos
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -45,15 +43,8 @@ var (
 		MetodoPagoYape:          {},
 		MetodoPagoPlin:          {},
 		MetodoPagoTransferencia: {},
-		MetodoPagoCulqi:         {},
-		MetodoPagoMercadoPago:   {},
 	}
 )
-
-// CredentialsEncryptor cifra credenciales sensibles de pasarela (AES-256-GCM) antes de guardarlas en BYTEA.
-type CredentialsEncryptor interface {
-	Encrypt(plaintext []byte) ([]byte, error)
-}
 
 // PublicCacheInvalidator invalida de forma desacoplada la ficha pública por slug en Valkey.
 type PublicCacheInvalidator interface {
@@ -63,17 +54,15 @@ type PublicCacheInvalidator interface {
 // Service contiene la lógica de negocio, validaciones y reglas RN-01/RN-03/RN-08/RN-09/RN-10 del módulo complejos.
 type Service struct {
 	repo        Repository
-	cipher      CredentialsEncryptor
 	storage     db.FileStorage
 	publicCache PublicCacheInvalidator
 	logger      *slog.Logger
 }
 
 // NewService crea un Service para la autogestión del complejo del dueño.
-func NewService(repo Repository, cipher CredentialsEncryptor) *Service {
+func NewService(repo Repository) *Service {
 	return &Service{
 		repo:   repo,
-		cipher: cipher,
 		logger: slog.Default(),
 	}
 }
@@ -1169,8 +1158,8 @@ func (s *Service) CreateMetodoPago(ctx context.Context, complejoID uuid.UUID, re
 	fields := make(map[string]string)
 
 	tipo := strings.ToUpper(strings.TrimSpace(req.Tipo))
-	if _, ok := validTiposMetodoPago[tipo]; !ok {
-		fields["tipo"] = "El tipo debe ser YAPE, PLIN, TRANSFERENCIA, CULQI o MERCADOPAGO"
+	if err := validateMetodoPagoDirecto(tipo, req.LlavePublica, req.Credenciales); err != nil {
+		return MetodoPago{}, err
 	}
 
 	params := SaveMetodoPagoParams{
@@ -1183,7 +1172,6 @@ func (s *Service) CreateMetodoPago(ctx context.Context, complejoID uuid.UUID, re
 		CCI:               normalizeOptionalString(req.CCI),
 		QRURL:             normalizeOptionalString(req.QRURL),
 		QRStorageKey:      normalizeOptionalString(req.QRStorageKey),
-		LlavePublica:      normalizeOptionalString(req.LlavePublica),
 		Instrucciones:     normalizeOptionalString(req.Instrucciones),
 		Activo:            true,
 	}
@@ -1191,34 +1179,13 @@ func (s *Service) CreateMetodoPago(ctx context.Context, complejoID uuid.UUID, re
 		params.Activo = *req.Activo
 	}
 
-	validateMetodoPagoFieldLengths(params, fields)
-
-	hasCreds, compactCreds, credErr := parseGatewayCredentials(req.Credenciales)
-	if credErr != "" {
-		fields["credenciales"] = credErr
-	}
-
-	if fields["tipo"] == "" {
-		validateMetodoPagoByType(params, true, hasCreds, fields)
-	}
+	validateMetodoPago(params, fields)
 
 	if len(fields) > 0 {
 		return MetodoPago{}, &ValidationError{
 			Message: "Datos inválidos para crear el método de pago",
 			Fields:  fields,
 		}
-	}
-
-	if hasCreds {
-		if s.cipher == nil {
-			return MetodoPago{}, errors.New("cifrador de credenciales no configurado")
-		}
-		encrypted, err := s.cipher.Encrypt(compactCreds)
-		if err != nil {
-			return MetodoPago{}, fmt.Errorf("error cifrando credenciales de pasarela: %w", err)
-		}
-		params.CredencialesCifradas = encrypted
-		params.UpdateCredenciales = true
 	}
 
 	created, err := s.repo.CreateMetodoPago(ctx, params)
@@ -1230,20 +1197,31 @@ func (s *Service) CreateMetodoPago(ctx context.Context, complejoID uuid.UUID, re
 }
 
 func (s *Service) UpdateMetodoPago(ctx context.Context, complejoID, metodoID uuid.UUID, req UpdateMetodoPagoRequest) (MetodoPago, error) {
-	hasRawCreds := len(bytes.TrimSpace(req.Credenciales)) > 0
-	if req.Etiqueta == nil && req.Titular == nil && req.EntidadFinanciera == nil &&
-		req.NumeroDestino == nil && req.CCI == nil && req.QRURL == nil &&
-		req.QRStorageKey == nil && req.LlavePublica == nil && !hasRawCreds &&
-		req.Instrucciones == nil && req.Activo == nil {
+	if req.Tipo != nil {
+		if err := validateMetodoPagoDirecto(strings.ToUpper(strings.TrimSpace(*req.Tipo)), nil, nil); err != nil {
+			return MetodoPago{}, err
+		}
 		return MetodoPago{}, &ValidationError{
-			Message: "Debe enviar al menos un campo para actualizar el método de pago",
-			Fields:  map[string]string{"body": "Se requiere al menos un campo editable"},
+			Message: "El tipo de método de pago no es editable",
+			Fields:  map[string]string{"tipo": "Registra un método nuevo para cambiar el tipo"},
 		}
 	}
 
 	current, err := s.repo.GetMetodoPago(ctx, complejoID, metodoID)
 	if err != nil {
 		return MetodoPago{}, err
+	}
+	if err := validateMetodoPagoDirecto(current.Tipo, req.LlavePublica, req.Credenciales); err != nil {
+		return MetodoPago{}, err
+	}
+
+	if req.Etiqueta == nil && req.Titular == nil && req.EntidadFinanciera == nil &&
+		req.NumeroDestino == nil && req.CCI == nil && req.QRURL == nil &&
+		req.QRStorageKey == nil && req.Instrucciones == nil && req.Activo == nil {
+		return MetodoPago{}, &ValidationError{
+			Message: "Debe enviar al menos un campo para actualizar el método de pago",
+			Fields:  map[string]string{"body": "Se requiere al menos un campo editable"},
+		}
 	}
 
 	params := SaveMetodoPagoParams{
@@ -1283,9 +1261,6 @@ func (s *Service) UpdateMetodoPago(ctx context.Context, complejoID, metodoID uui
 	if req.QRStorageKey != nil {
 		params.QRStorageKey = normalizeOptionalString(req.QRStorageKey)
 	}
-	if req.LlavePublica != nil {
-		params.LlavePublica = normalizeOptionalString(req.LlavePublica)
-	}
 	if req.Instrucciones != nil {
 		params.Instrucciones = normalizeOptionalString(req.Instrucciones)
 	}
@@ -1294,32 +1269,13 @@ func (s *Service) UpdateMetodoPago(ctx context.Context, complejoID, metodoID uui
 	}
 
 	fields := make(map[string]string)
-	validateMetodoPagoFieldLengths(params, fields)
-
-	hasCreds, compactCreds, credErr := parseGatewayCredentials(req.Credenciales)
-	if credErr != "" {
-		fields["credenciales"] = credErr
-	}
-
-	validateMetodoPagoByType(params, false, hasCreds, fields)
+	validateMetodoPago(params, fields)
 
 	if len(fields) > 0 {
 		return MetodoPago{}, &ValidationError{
 			Message: "Datos inválidos para actualizar el método de pago",
 			Fields:  fields,
 		}
-	}
-
-	if hasCreds {
-		if s.cipher == nil {
-			return MetodoPago{}, errors.New("cifrador de credenciales no configurado")
-		}
-		encrypted, err := s.cipher.Encrypt(compactCreds)
-		if err != nil {
-			return MetodoPago{}, fmt.Errorf("error cifrando credenciales de pasarela: %w", err)
-		}
-		params.CredencialesCifradas = encrypted
-		params.UpdateCredenciales = true
 	}
 
 	updated, err := s.repo.UpdateMetodoPago(ctx, params)
@@ -1438,72 +1394,30 @@ func validateMetodoPagoFieldLengths(p SaveMetodoPagoParams, fields map[string]st
 	if p.QRStorageKey != nil && utf8.RuneCountInString(*p.QRStorageKey) > 500 {
 		fields["qr_storage_key"] = "La clave de almacenamiento del QR excede el máximo permitido"
 	}
-	if p.LlavePublica != nil && utf8.RuneCountInString(*p.LlavePublica) > 200 {
-		fields["llave_publica"] = "La llave pública no puede exceder los 200 caracteres"
-	}
 	if p.Instrucciones != nil && utf8.RuneCountInString(*p.Instrucciones) > 255 {
 		fields["instrucciones"] = "Las instrucciones no pueden exceder los 255 caracteres"
 	}
 }
 
-func validateMetodoPagoByType(p SaveMetodoPagoParams, isCreate, hasCreds bool, fields map[string]string) {
-	switch p.Tipo {
-	case MetodoPagoYape, MetodoPagoPlin:
-		if p.Titular == nil {
-			fields["titular"] = "El nombre del titular es obligatorio para Yape o Plin"
-		}
-		if p.NumeroDestino == nil && p.QRURL == nil {
-			fields["numero_destino"] = "Debe registrar el número de celular (numero_destino) o qr_url para Yape o Plin"
-		}
-		if hasCreds {
-			fields["credenciales"] = "Las billeteras digitales (YAPE/PLIN) no aceptan credenciales de pasarela"
-		}
-	case MetodoPagoTransferencia:
-		if p.Titular == nil {
-			fields["titular"] = "El nombre del titular es obligatorio para transferencia bancaria"
-		}
-		if p.EntidadFinanciera == nil {
-			fields["entidad_financiera"] = "El banco (entidad_financiera) es obligatorio para transferencia bancaria"
-		}
-		if p.NumeroDestino == nil {
-			fields["numero_destino"] = "El número de cuenta (numero_destino) es obligatorio para transferencia bancaria"
-		}
-		if hasCreds {
-			fields["credenciales"] = "Las transferencias bancarias no aceptan credenciales de pasarela"
-		}
-	case MetodoPagoCulqi, MetodoPagoMercadoPago:
-		if p.LlavePublica == nil {
-			fields["llave_publica"] = "La llave pública (llave_publica) es obligatoria para pasarelas de pago"
-		}
-		if isCreate && !hasCreds && fields["credenciales"] == "" {
-			fields["credenciales"] = "Las credenciales privadas de la pasarela son obligatorias al registrar CULQI o MERCADOPAGO"
-		}
+func validateMetodoPagoDirecto(tipo string, llavePublica *string, credenciales []byte) error {
+	raw := bytes.TrimSpace(credenciales)
+	if _, ok := validTiposMetodoPago[tipo]; !ok || llavePublica != nil || (len(raw) != 0 && !bytes.Equal(raw, []byte("null"))) {
+		return ErrMetodoPagoNoDirecto
 	}
+	return nil
 }
 
-// parseGatewayCredentials valida que credenciales sea un objeto JSON no vacío (o ausente/null).
-func parseGatewayCredentials(raw json.RawMessage) (bool, []byte, string) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return false, nil, ""
+func validateMetodoPago(p SaveMetodoPagoParams, fields map[string]string) {
+	validateMetodoPagoFieldLengths(p, fields)
+	if p.Titular == nil {
+		fields["titular"] = "El nombre del titular es obligatorio"
 	}
-	if len(trimmed) > 16384 {
-		return false, nil, "Las credenciales exceden el tamaño máximo permitido"
+	if p.NumeroDestino == nil && p.QRURL == nil {
+		fields["numero_destino"] = "Debe registrar el número de destino o qr_url"
 	}
-
-	var obj map[string]any
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
-		return false, nil, "Las credenciales deben enviarse como un objeto JSON válido (ej. {\"secret_key\":\"...\"})"
+	if p.Tipo == MetodoPagoTransferencia && p.EntidadFinanciera == nil {
+		fields["entidad_financiera"] = "El banco (entidad_financiera) es obligatorio para transferencia bancaria"
 	}
-	if len(obj) == 0 {
-		return false, nil, "El objeto de credenciales no puede estar vacío"
-	}
-
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, trimmed); err != nil {
-		return false, nil, "No se pudo normalizar el JSON de credenciales"
-	}
-	return true, compact.Bytes(), ""
 }
 
 func normalizeOptionalString(v *string) *string {

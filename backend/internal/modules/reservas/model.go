@@ -60,7 +60,6 @@ const (
 	AccionNoShowRegistrado        = "NO_SHOW_REGISTRADO"
 	AccionReservaCanceladaJugador = "RESERVA_CANCELADA_JUGADOR"
 	AccionReservaCanceladaDueno   = "RESERVA_CANCELADA_DUENO"
-	AccionReembolsoResuelto       = "REEMBOLSO_RESUELTO"
 	AccionReprogramadaJugador     = "RESERVA_REPROGRAMADA_JUGADOR"
 	AccionReprogramadaDueno       = "RESERVA_REPROGRAMADA_DUENO"
 
@@ -70,7 +69,6 @@ const (
 	NotifReservaNoShow         = "RESERVA_NO_SHOW"
 	NotifReservaCancelada      = "RESERVA_CANCELADA"
 	NotifReservaReprogramada   = "RESERVA_REPROGRAMADA"
-	NotifReembolsoResuelto     = "REEMBOLSO_RESUELTO"
 	NotifSuscripcionVencida    = "SUSCRIPCION_VENCIDA"
 	NotifSuscripcionPorVencer  = "SUSCRIPCION_POR_VENCER"
 	NotifRecordatorioPartido   = "RECORDATORIO_PARTIDO"
@@ -113,7 +111,7 @@ var (
 	ErrInvalidReservaState       = errors.New("la reserva no se encuentra en un estado válido para esta operación")
 	ErrInvalidReservaOrigen      = errors.New("esta operación no aplica para el origen de esta reserva")
 	ErrCancellationWindowExpired = errors.New("ya venció la ventana mínima de cancelación o reprogramación configurada por el complejo")
-	ErrReembolsoNoPendiente      = errors.New("la reserva no tiene un reembolso directo pendiente")
+	ErrMargenAnticipacion        = errors.New("el inicio no cumple el margen mínimo de anticipación del complejo")
 	ErrMetodoPagoNotFound        = errors.New("método de pago no encontrado o inactivo en este complejo")
 	ErrMetodoPagoNoManual        = errors.New("el método de pago seleccionado no admite comprobantes manuales")
 	ErrComprobanteNotFound       = errors.New("comprobante de pago no encontrado")
@@ -154,6 +152,8 @@ type ComplejoContext struct {
 	Publicado               bool
 	UnidadReservaMin        int16
 	HoldDuracionMin         int16
+	MargenAnticipacionMin   int
+	DBNow                   time.Time
 	TipoAdelanto            string
 	ValorAdelanto           float64
 	HorasMinCancelacion     int16
@@ -404,6 +404,7 @@ type ComprobanteInfo struct {
 	MontoDeclarado    float64    `json:"monto_declarado"`
 	CodigoOperacion   *string    `json:"codigo_operacion,omitempty"`
 	EvidenciaEndpoint *string    `json:"evidencia_endpoint,omitempty"`
+	EvidenciaURL      *string    `json:"evidencia_url,omitempty"`
 	ValidadoAt        *time.Time `json:"validado_at,omitempty"`
 	MotivoRechazo     *string    `json:"motivo_rechazo,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
@@ -512,7 +513,6 @@ type JugadorReservaDetail struct {
 	ReembolsoPendiente    bool                `json:"reembolso_pendiente"`
 	ReembolsoResueltoAt   *time.Time          `json:"reembolso_resuelto_at,omitempty"`
 	ReprogramacionesCount int16               `json:"reprogramaciones_count"`
-	ExcedenteReembolso    float64             `json:"excedente_reembolso,omitempty"`
 	Complejo              ComplejoRutaInfo    `json:"complejo"`
 	Cancha                CanchaInfo          `json:"cancha"`
 	Comprobantes          []ComprobanteInfo   `json:"comprobantes"`
@@ -601,6 +601,7 @@ type DuenoReservasListResponse struct {
 
 // DuenoReservaDetail entrega la vista completa de una reserva para operaciones del dueño.
 type DuenoReservaDetail struct {
+	FaltasComplejo         int               `json:"-"`
 	ID                     uuid.UUID         `json:"id"`
 	ComplejoID             uuid.UUID         `json:"complejo_id"`
 	Cancha                 CanchaInfo        `json:"cancha"`
@@ -634,10 +635,27 @@ type DuenoReservaDetail struct {
 	ReembolsoPendiente     bool              `json:"reembolso_pendiente"`
 	ReembolsoResueltoAt    *time.Time        `json:"reembolso_resuelto_at,omitempty"`
 	ReprogramacionesCount  int16             `json:"reprogramaciones_count"`
-	ExcedenteReembolso     float64           `json:"excedente_reembolso,omitempty"`
 	Comprobantes           []ComprobanteInfo `json:"comprobantes"`
 	CreatedAt              time.Time         `json:"created_at"`
 	UpdatedAt              time.Time         `json:"updated_at"`
+}
+
+// Los campos externos con omitempty ocultan los campos administrativos embebidos.
+type recepcionistaReservaItem struct {
+	DuenoReservaItem
+	NotasInternas  *string  `json:"notas_internas,omitempty"`
+	PrecioBase     *float64 `json:"precio_base,omitempty"`
+	MontoDescuento *float64 `json:"monto_descuento,omitempty"`
+}
+
+type recepcionistaReservaDetail struct {
+	DuenoReservaDetail
+	NotasInternas  *string    `json:"notas_internas,omitempty"`
+	PrecioBase     *float64   `json:"precio_base,omitempty"`
+	MontoDescuento *float64   `json:"monto_descuento,omitempty"`
+	CuponID        *uuid.UUID `json:"cupon_id,omitempty"`
+	FaltasComplejo int        `json:"faltas_complejo"`
+	AlertaFaltas   bool       `json:"alerta_faltas"`
 }
 
 // RechazarComprobanteRequest representa el cuerpo de POST /api/v1/dueno/reservas/{reservaID}/rechazar.
@@ -677,11 +695,6 @@ type NoShowRequest struct {
 
 // CancelarReservaRequest representa el cuerpo de cancelación para jugador (motivo opcional) o dueño (motivo obligatorio).
 type CancelarReservaRequest struct {
-	Motivo string `json:"motivo,omitempty"`
-}
-
-// ReembolsoResueltoRequest representa el cuerpo opcional de POST /api/v1/dueno/reservas/{reservaID}/reembolso-resuelto.
-type ReembolsoResueltoRequest struct {
 	Motivo string `json:"motivo,omitempty"`
 }
 

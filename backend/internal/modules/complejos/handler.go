@@ -639,10 +639,10 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, r *http.Request, even
 		apphttp.WriteError(w, http.StatusNotFound, "TARIFA_NOT_FOUND", "Tarifa por franja no encontrada")
 	case errors.Is(err, ErrCuponNotFound):
 		apphttp.WriteError(w, http.StatusNotFound, "CUPON_NOT_FOUND", "Cupón no encontrado")
+	case errors.Is(err, ErrMetodoPagoNoDirecto):
+		apphttp.WriteError(w, http.StatusUnprocessableEntity, "METODO_PAGO_NO_DIRECTO", err.Error())
 	case errors.Is(err, ErrMetodoPagoNotFound):
 		apphttp.WriteError(w, http.StatusNotFound, "METODO_PAGO_NOT_FOUND", "Método de pago no encontrado")
-	case errors.Is(err, ErrMetodoPagoNoQR):
-		apphttp.WriteError(w, http.StatusBadRequest, "METODO_PAGO_NO_QR", ErrMetodoPagoNoQR.Error())
 	case errors.Is(err, ErrFileTooLarge):
 		apphttp.WriteError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", ErrFileTooLarge.Error())
 	case errors.Is(err, ErrInvalidFileType):

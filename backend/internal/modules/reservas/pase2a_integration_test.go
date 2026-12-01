@@ -59,7 +59,7 @@ func openPase2APostgres(t *testing.T) (context.Context, *pgxpool.Pool) {
 		t.Fatal("no se pudo crear el pool de integración")
 	}
 	t.Cleanup(pool.Close)
-	for _, file := range []string{"000001_init.up.sql", "000002_srs_v02.up.sql", "000002_srs_v02.up.sql"} {
+	for _, file := range []string{"000001_init.up.sql", "000002_srs_v02.up.sql", "000002_srs_v02.up.sql", "000003_cero_reembolsos.up.sql"} {
 		sql, err := os.ReadFile(filepath.Join("..", "..", "..", "migrations", file))
 		if err != nil {
 			t.Fatal(err)
@@ -205,6 +205,11 @@ func TestPase2APostgresReservaYRecepcion(t *testing.T) {
 	if _, err := repo.RegisterComprobanteTx(ctx, comp); err != nil {
 		t.Fatal(err)
 	}
+	exec(`UPDATE comprobantes_pago SET monto_declarado = 99.99 WHERE id = $1`, comp.ComprobanteID)
+	if _, err := repo.AprobarComprobanteTx(ctx, venue, hold.Reserva.ID, owner, uuid.NewString()); !errors.Is(err, ErrMontoNoConciliado) {
+		t.Fatalf("aprobar con monto adulterado: %v", err)
+	}
+	exec(`UPDATE comprobantes_pago SET monto_declarado = 100 WHERE id = $1`, comp.ComprobanteID)
 	if _, err := repo.AprobarComprobanteTx(ctx, venue, hold.Reserva.ID, owner, uuid.NewString()); err != nil {
 		t.Fatal(err)
 	}
@@ -213,6 +218,39 @@ func TestPase2APostgresReservaYRecepcion(t *testing.T) {
 	detail, err := repo.CheckinReservaTx(ctx, venue, hold.Reserva.ID, owner, "")
 	if err != nil || detail.Estado != EstadoCompletada || detail.MetodoPagoSaldo != nil || detail.SaldoPagadoAt != nil {
 		t.Fatalf("check-in pagado 100%%: lugar=%s, %v", detail.Estado, err)
+	}
+
+	for _, avisoJugador := range []bool{true, false} {
+		paid := newBooking()
+		comp.ReservaID, comp.ComprobanteID, comp.CodigoOperacion = paid.Reserva.ID, uuid.New(), uuid.NewString()
+		if _, err := repo.RegisterComprobanteTx(ctx, comp); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := repo.AprobarComprobanteTx(ctx, venue, paid.Reserva.ID, owner, uuid.NewString()); err != nil {
+			t.Fatal(err)
+		}
+		if avisoJugador {
+			cancelada, err := repo.AvisarNoAsistenciaTx(ctx, player, paid.Reserva.ID, "")
+			if err != nil || cancelada.Estado != EstadoCancelada || cancelada.ReembolsoPendiente {
+				t.Fatalf("aviso con adelanto aprobado: %+v %v", cancelada, err)
+			}
+			var faltasActuales, avisosComplejo int
+			err = pool.QueryRow(ctx, `SELECT faltas_count, (SELECT count(*) FROM notificaciones
+				WHERE reserva_id = $1 AND usuario_id = $2 AND tipo = 'RESERVA_CANCELADA')
+				FROM jugador_faltas_complejo WHERE jugador_id = $3 AND complejo_id = $4`,
+				paid.Reserva.ID, owner, player, venue).Scan(&faltasActuales, &avisosComplejo)
+			if err != nil || faltasActuales != faults || avisosComplejo != 1 {
+				t.Fatalf("aviso: faltas=%d, notificaciones=%d, error=%v", faltasActuales, avisosComplejo, err)
+			}
+		} else {
+			cancelada, err := repo.CancelReservaDuenoTx(ctx, venue, paid.Reserva.ID, owner, "Motivo de prueba")
+			if err != nil || cancelada.Estado != EstadoCancelada || cancelada.ReembolsoPendiente {
+				t.Fatalf("cancelación del dueño con adelanto aprobado: %+v %v", cancelada, err)
+			}
+		}
+		if result := view(); len(result.Disponibles) != 1 {
+			t.Fatalf("la cancelación no liberó el horario: %+v", result)
+		}
 	}
 
 	for i := 0; i < 5; i++ {
@@ -306,8 +344,9 @@ func TestPase2APostgresReservaYRecepcion(t *testing.T) {
 	for i, state := range []string{"CONFIRMADA", "NO_SHOW", "COMPLETADA", "CANCELADA"} {
 		slot := day.Add(time.Duration(i+1) * time.Hour)
 		exec(`INSERT INTO reservas (complejo_id, cancha_id, origen, cliente_externo_nombre, estado, rango_horario,
-			precio_base, monto_total, monto_adelanto, saldo_pendiente)
-			VALUES ($1,$2,'EXTERNA','Cliente prueba',$3,tstzrange($4,$5,'[)'),100,100,25,75)`,
+			precio_base, monto_total, monto_adelanto, saldo_pendiente, saldo_pagado_at)
+			VALUES ($1,$2,'EXTERNA','Cliente prueba',$3,tstzrange($4,$5,'[)'),100,100,25,75,
+				CASE WHEN $3 = 'COMPLETADA' THEN NOW() END)`,
 			venue, court, state, slot, slot.Add(time.Hour))
 	}
 	exec(`INSERT INTO reservas (complejo_id, cancha_id, origen, motivo_bloqueo, estado, rango_horario,
@@ -321,12 +360,29 @@ func TestPase2APostgresReservaYRecepcion(t *testing.T) {
 	exec(`INSERT INTO comprobantes_pago (reserva_id, complejo_id, metodo_pago_id, estado_revision, monto_declarado, monto_conciliado)
 		VALUES ($1,$2,$3,'APROBADO',40,40), ($1,$2,$3,'PENDIENTE',20,20)`, web, venue, method)
 
+	totalExterno, adelantoExterno := 150.0, 125.0
+	external, err := repo.CreateExternaTx(ctx, CreateExternaTxInput{
+		ComplejoID: venue, CanchaID: court, DuenoUserID: owner,
+		Inicio: day.Add(11 * time.Hour), Fin: day.Add(12 * time.Hour), ClienteExternoNombre: "Cliente",
+		MontoTotalOverride: &totalExterno, MontoAdelanto: &adelantoExterno, CodigoQR: uuid.NewString(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reprogramada, err := repo.ReprogramarDuenoTx(ctx, ReprogramarTxInput{
+		ReservaID: external.ID, ComplejoID: &venue, IsDueno: true, ActorID: owner,
+		NuevoInicio: day.Add(12 * time.Hour), NuevoFin: day.Add(13 * time.Hour),
+	})
+	if err != nil || reprogramada.MontoAdelanto != 100 || reprogramada.SaldoPendiente != 0 || reprogramada.ReembolsoPendiente {
+		t.Fatalf("reprogramación de externa con adelanto mayor al nuevo total: %+v %v", reprogramada, err)
+	}
+
 	finance, err := reportes.NewRepository(pool).GetPeriodoAggregates(ctx, venue, day, day.AddDate(0, 0, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := finance.Finanzas; got.IngresosConfirmadosTotal != 250 || got.AdelantosCobrados != 115 ||
-		got.SaldosCobrados != 135 || got.SaldosPendientesPorCobrar != 75 {
+	if got := finance.Finanzas; got.IngresosConfirmadosTotal != 600 || got.AdelantosCobrados != 465 ||
+		got.SaldosCobrados != 135 || got.SaldosPendientesPorCobrar != 75 || got.ReembolsosPendientesCount != 0 {
 		t.Fatalf("finanzas conciliadas inesperadas: %+v", got)
 	}
 

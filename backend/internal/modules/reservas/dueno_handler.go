@@ -26,6 +26,7 @@ func (h *Handler) RegisterRecepcionistaRoutes(r chi.Router) {
 	r.Get("/comprobantes/{comprobanteID}/evidencia", h.handleGetComprobanteEvidencia)
 	r.Post("/reservas/externas", h.handleCreateExterna)
 	r.Get("/reservas/qr/{codigoQR}", h.handleGetDuenoReservaByQR)
+	r.Get("/reservas/{reservaID}", h.handleGetDuenoReservaDetail)
 	r.Post("/reservas/{reservaID}/aprobar", h.handleAprobarComprobante)
 	r.Post("/reservas/{reservaID}/rechazar", h.handleRechazarComprobante)
 	r.Post("/reservas/{reservaID}/checkin", h.handleCheckinReserva)
@@ -97,15 +98,28 @@ func (h *Handler) listDuenoReservas(w http.ResponseWriter, r *http.Request, hist
 		return
 	}
 
-	if user, ok := apphttp.AuthUserFromContext(r.Context()); ok && user.Rol == apphttp.RoleRecepcionista {
+	if isRecepcionista(r) {
+		items := make([]recepcionistaReservaItem, 0, len(res.Items))
 		for _, item := range res.Items {
-			if item.UltimoComprobantePendiente != nil && item.UltimoComprobantePendiente.EvidenciaEndpoint != nil {
-				url := "/api/v1/recepcionista/comprobantes/" + item.UltimoComprobantePendiente.ID.String() + "/evidencia"
-				item.UltimoComprobantePendiente.EvidenciaEndpoint = &url
+			if item.UltimoComprobantePendiente != nil {
+				comprobante := recepcionistaComprobante(*item.UltimoComprobantePendiente)
+				item.UltimoComprobantePendiente = &comprobante
 			}
+			items = append(items, recepcionistaReservaItem{DuenoReservaItem: item})
 		}
+		apphttp.WriteJSON(w, http.StatusOK, struct {
+			DuenoReservasListResponse
+			Items []recepcionistaReservaItem `json:"items"`
+		}{DuenoReservasListResponse: res, Items: items})
+		return
 	}
 
+	for i := range res.Items {
+		if res.Items[i].Estado != EstadoPorValidar {
+			res.Items[i].FaltasComplejo = 0
+			res.Items[i].AlertaFaltas = false
+		}
+	}
 	apphttp.WriteJSON(w, http.StatusOK, res)
 }
 
@@ -126,7 +140,7 @@ func (h *Handler) handleAprobarComprobante(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	apphttp.WriteJSON(w, http.StatusOK, res)
+	writeReservaOperativa(w, r, http.StatusOK, res)
 }
 
 func (h *Handler) handleRechazarComprobante(w http.ResponseWriter, r *http.Request) {
@@ -152,7 +166,7 @@ func (h *Handler) handleRechazarComprobante(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	apphttp.WriteJSON(w, http.StatusOK, res)
+	writeReservaOperativa(w, r, http.StatusOK, res)
 }
 
 func (h *Handler) handleCreateExterna(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +187,7 @@ func (h *Handler) handleCreateExterna(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	apphttp.WriteJSON(w, http.StatusCreated, res)
+	writeReservaOperativa(w, r, http.StatusCreated, res)
 }
 
 func (h *Handler) handleCreateBloqueo(w http.ResponseWriter, r *http.Request) {
@@ -194,7 +208,24 @@ func (h *Handler) handleCreateBloqueo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	apphttp.WriteJSON(w, http.StatusCreated, res)
+	writeReservaOperativa(w, r, http.StatusCreated, res)
+}
+
+func (h *Handler) handleGetDuenoReservaDetail(w http.ResponseWriter, r *http.Request) {
+	_, complejoID, ok := duenoActorFromRequest(w, r)
+	if !ok {
+		return
+	}
+	reservaID, ok := parseReservaIDParam(w, r)
+	if !ok {
+		return
+	}
+	res, err := h.service.repo.GetDuenoReservaDetail(r.Context(), complejoID, reservaID)
+	if err != nil {
+		h.writeServiceError(w, r, "dueno_detalle_reserva_error", err)
+		return
+	}
+	writeReservaOperativa(w, r, http.StatusOK, res)
 }
 
 func (h *Handler) handleGetDuenoReservaByQR(w http.ResponseWriter, r *http.Request) {
@@ -211,7 +242,7 @@ func (h *Handler) handleGetDuenoReservaByQR(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	apphttp.WriteJSON(w, http.StatusOK, res)
+	writeReservaOperativa(w, r, http.StatusOK, res)
 }
 
 func (h *Handler) handleCheckinReserva(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +268,7 @@ func (h *Handler) handleCheckinReserva(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	apphttp.WriteJSON(w, http.StatusOK, res)
+	writeReservaOperativa(w, r, http.StatusOK, res)
 }
 
 func (h *Handler) handleMarkNoShow(w http.ResponseWriter, r *http.Request) {
@@ -263,7 +294,7 @@ func (h *Handler) handleMarkNoShow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	apphttp.WriteJSON(w, http.StatusOK, res)
+	writeReservaOperativa(w, r, http.StatusOK, res)
 }
 
 func (h *Handler) handleCancelReservaDueno(w http.ResponseWriter, r *http.Request) {
@@ -292,30 +323,8 @@ func (h *Handler) handleCancelReservaDueno(w http.ResponseWriter, r *http.Reques
 	apphttp.WriteJSON(w, http.StatusOK, res)
 }
 
-func (h *Handler) handleMarkReembolsoResuelto(w http.ResponseWriter, r *http.Request) {
-	user, complejoID, ok := duenoActorFromRequest(w, r)
-	if !ok {
-		return
-	}
-
-	reservaID, ok := parseReservaIDParam(w, r)
-	if !ok {
-		return
-	}
-
-	var req ReembolsoResueltoRequest
-	if err := apphttp.DecodeOptionalJSON(w, r, &req); err != nil {
-		apphttp.WriteError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
-		return
-	}
-
-	res, err := h.service.MarkReembolsoResuelto(r.Context(), complejoID, reservaID, user.UserID, req)
-	if err != nil {
-		h.writeServiceError(w, r, "dueno_reembolso_resuelto_error", err)
-		return
-	}
-
-	apphttp.WriteJSON(w, http.StatusOK, res)
+func (h *Handler) handleMarkReembolsoResuelto(w http.ResponseWriter, _ *http.Request) {
+	apphttp.WriteError(w, http.StatusGone, "REEMBOLSOS_DESHABILITADOS", "La aplicación no gestiona devoluciones")
 }
 
 func (h *Handler) handleReprogramarDueno(w http.ResponseWriter, r *http.Request) {
@@ -427,4 +436,35 @@ func parseReservaIDParam(w http.ResponseWriter, r *http.Request) (uuid.UUID, boo
 		return uuid.Nil, false
 	}
 	return reservaID, true
+}
+
+func isRecepcionista(r *http.Request) bool {
+	actor, ok := apphttp.AuthUserFromContext(r.Context())
+	return ok && actor.Rol == apphttp.RoleRecepcionista
+}
+
+func recepcionistaComprobante(comprobante ComprobanteInfo) ComprobanteInfo {
+	if comprobante.EvidenciaEndpoint != nil {
+		url := "/api/v1/recepcionista/comprobantes/" + comprobante.ID.String() + "/evidencia"
+		comprobante.EvidenciaEndpoint = &url
+		comprobante.EvidenciaURL = &url
+	}
+	return comprobante
+}
+
+func writeReservaOperativa(w http.ResponseWriter, r *http.Request, status int, res DuenoReservaDetail) {
+	if !isRecepcionista(r) {
+		apphttp.WriteJSON(w, status, res)
+		return
+	}
+	comprobantes := make([]ComprobanteInfo, 0, len(res.Comprobantes))
+	for _, comprobante := range res.Comprobantes {
+		comprobantes = append(comprobantes, recepcionistaComprobante(comprobante))
+	}
+	res.Comprobantes = comprobantes
+	apphttp.WriteJSON(w, status, recepcionistaReservaDetail{
+		DuenoReservaDetail: res,
+		FaltasComplejo:     res.FaltasComplejo,
+		AlertaFaltas:       res.FaltasComplejo >= 4,
+	})
 }

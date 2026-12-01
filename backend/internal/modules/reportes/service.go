@@ -52,7 +52,6 @@ func (s *Service) GetResumen(ctx context.Context, complejoID uuid.UUID, rawDesde
 		AdelantosCobrados:         round2(agg.Finanzas.AdelantosCobrados),
 		SaldosCobrados:            round2(agg.Finanzas.SaldosCobrados),
 		SaldosPendientesPorCobrar: round2(agg.Finanzas.SaldosPendientesPorCobrar),
-		ReembolsosPendientesCount: agg.Finanzas.ReembolsosPendientesCount,
 	}
 
 	porEstado := make(map[string]int, len(allEstados))

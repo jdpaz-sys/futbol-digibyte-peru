@@ -107,7 +107,7 @@ func (r *PostgresRepository) ListDuenoReservas(ctx context.Context, complejoID u
 		FROM reservas r
 		INNER JOIN canchas ca ON ca.id = r.cancha_id
 		LEFT JOIN usuarios u ON u.id = r.jugador_id
-		LEFT JOIN jugador_faltas_complejo f ON r.estado = 'POR_VALIDAR' AND f.jugador_id = r.jugador_id AND f.complejo_id = r.complejo_id
+		LEFT JOIN jugador_faltas_complejo f ON f.jugador_id = r.jugador_id AND f.complejo_id = r.complejo_id
 		LEFT JOIN LATERAL (
 			SELECT
 				cp.id,
@@ -994,7 +994,7 @@ func (r *PostgresRepository) MarkNoShowTx(ctx context.Context, complejoID, reser
 	return detail, nil
 }
 
-// CancelReservaJugadorTx cancela una reserva del jugador validando ventana RN-13 y marcando reembolso_pendiente (RN-14).
+// CancelReservaJugadorTx cancela una reserva del jugador validando ventana RN-13.
 func (r *PostgresRepository) CancelReservaJugadorTx(ctx context.Context, jugadorID, reservaID uuid.UUID, motivo string) (JugadorReservaDetail, error) {
 	return r.cancelReservaJugadorTx(ctx, jugadorID, reservaID, motivo, false)
 }
@@ -1030,36 +1030,14 @@ func (r *PostgresRepository) cancelReservaJugadorTx(ctx context.Context, jugador
 	if !aviso && locked.Estado != EstadoPendientePago && windowErr != nil {
 		return JugadorReservaDetail{}, windowErr
 	}
-	var reembolsoPendiente bool
-	if windowErr == nil && toCents(locked.MontoAdelanto) > 0 {
-		err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM comprobantes_pago
-			WHERE reserva_id = $1 AND estado_revision = 'APROBADO' AND monto_conciliado > 0)`, reservaID).Scan(&reembolsoPendiente)
-		if err != nil {
-			return JugadorReservaDetail{}, err
-		}
-	}
-
 	var motivoParam *string
 	if motivo != "" {
 		m := motivo
 		motivoParam = &m
 	}
 
-	const cancelSQL = `
-		UPDATE reservas
-		SET estado = 'CANCELADA',
-		    cancelado_at = $2::timestamptz,
-		    motivo_cancelacion = $3,
-		    reembolso_pendiente = $4
-		WHERE id = $1
-		  AND estado IN ('PENDIENTE_PAGO', 'POR_VALIDAR', 'CONFIRMADA')`
-
-	tag, err := tx.Exec(ctx, cancelSQL, reservaID, locked.DBNow, motivoParam, reembolsoPendiente)
-	if err != nil {
-		return JugadorReservaDetail{}, fmt.Errorf("error cancelando reserva del jugador: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return JugadorReservaDetail{}, ErrInvalidReservaState
+	if err := cancelarReservaTx(ctx, tx, locked, motivoParam); err != nil {
+		return JugadorReservaDetail{}, err
 	}
 
 	if locked.CuponID != nil {
@@ -1107,9 +1085,6 @@ func (r *PostgresRepository) cancelReservaJugadorTx(ctx context.Context, jugador
 		iniLima.Format("15:04"),
 		finLima.Format("15:04"),
 	)
-	if reembolsoPendiente {
-		notifMsg += " Requiere coordinar reembolso directo del adelanto."
-	}
 	if motivo != "" {
 		notifMsg += fmt.Sprintf(" Motivo: %s", motivo)
 	}
@@ -1132,7 +1107,7 @@ func (r *PostgresRepository) cancelReservaJugadorTx(ctx context.Context, jugador
 }
 
 // CancelReservaDuenoTx cancela una reserva del complejo (APP, EXTERNA o BLOQUEO_MANTENIMIENTO),
-// activa reembolso_pendiente si existió pago previo, revierte cupón, audita y notifica al jugador.
+// revierte cupón, audita y notifica al jugador.
 func (r *PostgresRepository) CancelReservaDuenoTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, motivo string) (DuenoReservaDetail, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -1150,34 +1125,8 @@ func (r *PostgresRepository) CancelReservaDuenoTx(ctx context.Context, complejoI
 		return DuenoReservaDetail{}, ErrInvalidReservaState
 	}
 
-	reembolsoPendiente := false
-	switch locked.Origen {
-	case OrigenApp:
-		if locked.Estado == EstadoPorValidar || locked.Estado == EstadoConfirmada {
-			reembolsoPendiente = true
-		}
-	case OrigenExterna:
-		if toCents(locked.MontoAdelanto) > 0 {
-			reembolsoPendiente = true
-		}
-	}
-
-	const cancelSQL = `
-		UPDATE reservas
-		SET estado = 'CANCELADA',
-		    cancelado_at = $3::timestamptz,
-		    motivo_cancelacion = $4,
-		    reembolso_pendiente = $5
-		WHERE id = $1
-		  AND complejo_id = $2
-		  AND estado IN ('PENDIENTE_PAGO', 'POR_VALIDAR', 'CONFIRMADA')`
-
-	tag, err := tx.Exec(ctx, cancelSQL, reservaID, complejoID, locked.DBNow, motivo, reembolsoPendiente)
-	if err != nil {
-		return DuenoReservaDetail{}, fmt.Errorf("error cancelando reserva por dueño: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return DuenoReservaDetail{}, ErrInvalidReservaState
+	if err := cancelarReservaTx(ctx, tx, locked, &motivo); err != nil {
+		return DuenoReservaDetail{}, err
 	}
 
 	if locked.CuponID != nil {
@@ -1216,9 +1165,6 @@ func (r *PostgresRepository) CancelReservaDuenoTx(ctx context.Context, complejoI
 			finLima.Format("15:04"),
 			motivo,
 		)
-		if reembolsoPendiente {
-			msg += " El complejo gestionará el reembolso directo de tu adelanto."
-		}
 		if err := insertNotificacionTx(ctx, tx, *locked.JugadorID, &complejoID, &reservaID, NotifReservaCancelada, "Reserva cancelada por el complejo", msg); err != nil {
 			return DuenoReservaDetail{}, err
 		}
@@ -1236,87 +1182,26 @@ func (r *PostgresRepository) CancelReservaDuenoTx(ctx context.Context, complejoI
 	return detail, nil
 }
 
-// MarkReembolsoResueltoTx marca reembolso_pendiente = false y reembolso_resuelto_at = NOW() (RN-14).
-func (r *PostgresRepository) MarkReembolsoResueltoTx(ctx context.Context, complejoID, reservaID, duenoUserID uuid.UUID, motivo string) (DuenoReservaDetail, error) {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return DuenoReservaDetail{}, fmt.Errorf("error iniciando transacción de reembolso resuelto: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
-
-	locked, err := lockDuenoReservaTx(ctx, tx, complejoID, reservaID)
-	if err != nil {
-		return DuenoReservaDetail{}, err
-	}
-	if !locked.ReembolsoPendiente {
-		return DuenoReservaDetail{}, ErrReembolsoNoPendiente
-	}
-
-	const updateSQL = `
+func cancelarReservaTx(ctx context.Context, tx pgx.Tx, locked lockedReservaRow, motivo *string) error {
+	const query = `
 		UPDATE reservas
-		SET reembolso_pendiente = false,
-		    reembolso_resuelto_at = $3::timestamptz
+		SET estado = 'CANCELADA',
+		    cancelado_at = $3::timestamptz,
+		    motivo_cancelacion = $4,
+		    reembolso_pendiente = false
 		WHERE id = $1
 		  AND complejo_id = $2
-		  AND reembolso_pendiente = true`
-
-	tag, err := tx.Exec(ctx, updateSQL, reservaID, complejoID, locked.DBNow)
+		  AND estado IN ('PENDIENTE_PAGO', 'POR_VALIDAR', 'CONFIRMADA')`
+	tag, err := tx.Exec(ctx, query, locked.ID, locked.ComplejoID, locked.DBNow, motivo)
 	if err != nil {
-		return DuenoReservaDetail{}, fmt.Errorf("error marcando reembolso como resuelto: %w", err)
+		return fmt.Errorf("error cancelando reserva: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return DuenoReservaDetail{}, ErrReembolsoNoPendiente
+		return ErrInvalidReservaState
 	}
-
-	auditMotivo := motivo
-	if auditMotivo == "" {
-		auditMotivo = "Reembolso directo marcado como resuelto por el complejo"
-	}
-
-	if err := insertAuditoriaTx(ctx, tx, auditInsertParams{
-		ReservaID:        reservaID,
-		ComplejoID:       complejoID,
-		Accion:           AccionReembolsoResuelto,
-		EstadoAnterior:   strPtr(locked.Estado),
-		EstadoNuevo:      locked.Estado,
-		CanchaAnteriorID: &locked.CanchaID,
-		CanchaNuevaID:    &locked.CanchaID,
-		RangoAnteriorIni: &locked.Inicio,
-		RangoAnteriorFin: &locked.Fin,
-		RangoNuevoIni:    &locked.Inicio,
-		RangoNuevoFin:    &locked.Fin,
-		ActorID:          &duenoUserID,
-		Motivo:           auditMotivo,
-	}); err != nil {
-		return DuenoReservaDetail{}, err
-	}
-
-	if locked.JugadorID != nil {
-		msg := fmt.Sprintf(
-			"%s registró como resuelto el reembolso directo asociado a tu reserva en %s.",
-			locked.ComplejoNombre,
-			locked.CanchaNombre,
-		)
-		if err := insertNotificacionTx(ctx, tx, *locked.JugadorID, &complejoID, &reservaID, NotifReembolsoResuelto, "Reembolso directo resuelto", msg); err != nil {
-			return DuenoReservaDetail{}, err
-		}
-	}
-
-	detail, err := getDuenoReservaDetail(ctx, tx, complejoID, reservaID)
-	if err != nil {
-		return DuenoReservaDetail{}, err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return DuenoReservaDetail{}, fmt.Errorf("error confirmando reembolso resuelto: %w", err)
-	}
-
-	return detail, nil
+	return nil
 }
 
-// ReprogramarJugadorTx reprograma in-place una reserva CONFIRMADA del jugador respetando RN-13 y Decisión 4.
 func (r *PostgresRepository) ReprogramarJugadorTx(ctx context.Context, in ReprogramarTxInput) (JugadorReservaDetail, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -1326,8 +1211,7 @@ func (r *PostgresRepository) ReprogramarJugadorTx(ctx context.Context, in Reprog
 		_ = tx.Rollback(ctx)
 	}()
 
-	excedente, err := executeReprogramTx(ctx, tx, in)
-	if err != nil {
+	if err := executeReprogramTx(ctx, tx, in); err != nil {
 		return JugadorReservaDetail{}, err
 	}
 
@@ -1335,7 +1219,6 @@ func (r *PostgresRepository) ReprogramarJugadorTx(ctx context.Context, in Reprog
 	if err != nil {
 		return JugadorReservaDetail{}, err
 	}
-	detail.ExcedenteReembolso = excedente
 
 	if err := tx.Commit(ctx); err != nil {
 		return JugadorReservaDetail{}, fmt.Errorf("error confirmando reprogramación del jugador: %w", err)
@@ -1354,8 +1237,7 @@ func (r *PostgresRepository) ReprogramarDuenoTx(ctx context.Context, in Reprogra
 		_ = tx.Rollback(ctx)
 	}()
 
-	excedente, err := executeReprogramTx(ctx, tx, in)
-	if err != nil {
+	if err := executeReprogramTx(ctx, tx, in); err != nil {
 		return DuenoReservaDetail{}, err
 	}
 
@@ -1363,7 +1245,6 @@ func (r *PostgresRepository) ReprogramarDuenoTx(ctx context.Context, in Reprogra
 	if err != nil {
 		return DuenoReservaDetail{}, err
 	}
-	detail.ExcedenteReembolso = excedente
 
 	if err := tx.Commit(ctx); err != nil {
 		return DuenoReservaDetail{}, fmt.Errorf("error confirmando reprogramación por dueño: %w", err)
@@ -1372,40 +1253,40 @@ func (r *PostgresRepository) ReprogramarDuenoTx(ctx context.Context, in Reprogra
 	return detail, nil
 }
 
-func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (float64, error) {
+func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) error {
 	var (
 		locked lockedReservaRow
 		err    error
 	)
 	if in.IsDueno {
 		if in.ComplejoID == nil {
-			return 0, ErrReservaNotFound
+			return ErrReservaNotFound
 		}
 		locked, err = lockDuenoReservaTx(ctx, tx, *in.ComplejoID, in.ReservaID)
 	} else {
 		locked, err = lockReservaByIDTx(ctx, tx, in.ReservaID)
 	}
 	if err != nil {
-		return 0, err
+		return err
 	}
 
 	if !in.IsDueno {
 		if in.JugadorID == nil || locked.JugadorID == nil || *locked.JugadorID != *in.JugadorID {
-			return 0, ErrReservaForbidden
+			return ErrReservaForbidden
 		}
 	}
 
 	if locked.Estado != EstadoConfirmada {
-		return 0, ErrInvalidReservaState
+		return ErrInvalidReservaState
 	}
 
 	if locked.ReprogramacionesCount >= 2 {
-		return 0, ErrLimiteReprogramaciones
+		return ErrLimiteReprogramaciones
 	}
 
 	if !in.IsDueno {
 		if err := ValidateCancellationWindow(locked.Inicio, locked.HorasMinCancelacion, locked.DBNow); err != nil {
-			return 0, err
+			return err
 		}
 	}
 
@@ -1416,18 +1297,18 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 
 	targetCancha, err := getActiveCancha(ctx, tx, locked.ComplejoID, targetCanchaID)
 	if err != nil {
-		return 0, err
+		return err
 	}
 
 	dayStart, diaSemana, startMin, endMin, err := ExtractRangeMinutesLima(in.NuevoInicio, in.NuevoFin)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	normInicio := dayStart.Add(time.Duration(startMin) * time.Minute)
 	normFin := dayStart.Add(time.Duration(endMin) * time.Minute)
 
 	if targetCanchaID == locked.CanchaID && normInicio.Equal(locked.Inicio) && normFin.Equal(locked.Fin) {
-		return 0, &ValidationError{
+		return &ValidationError{
 			Message: "La reprogramación requiere modificar la cancha o el rango horario",
 			Fields: map[string]string{
 				"nuevo_inicio": "La nueva cancha y horario son idénticos a la reserva actual",
@@ -1436,37 +1317,56 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 	}
 
 	var (
-		precioBase         float64
-		montoDescuento     float64
-		montoTotal         float64
-		montoAdelanto      float64
-		saldoPendiente     float64
-		reembolsoPendiente = locked.ReembolsoPendiente
-		excedenteReembolso float64
+		precioBase             float64
+		montoDescuento         float64
+		montoTotal             float64
+		montoAdelanto          float64
+		saldoPendiente         float64
+		adelantoExternoCobrado *string
 	)
 
 	if locked.Origen == OrigenBloqueoMantenimiento {
 		if !normFin.After(locked.DBNow) {
-			return 0, ErrSlotEnPasado
+			return ErrSlotEnPasado
 		}
 	} else {
 		complejo, err := getComplejoByIDForDueno(ctx, tx, locked.ComplejoID)
 		if err != nil {
-			return 0, err
+			return err
+		}
+		if !in.IsDueno {
+			if err := validateMargenAnticipacion(normInicio, locked.DBNow, complejo.MargenAnticipacionMin); err != nil {
+				return err
+			}
+		}
+		adelantoPagado := locked.MontoAdelanto
+		switch locked.Origen {
+		case OrigenExterna:
+			adelantoPagado = locked.AdelantoExternoCobrado
+			adelantoExternoCobrado = strPtr(formatDecimal(adelantoPagado))
+		case OrigenApp:
+			const adelantoSQL = `
+				SELECT COALESCE(SUM(monto_conciliado), $3::numeric)::float8
+				FROM comprobantes_pago
+				WHERE reserva_id = $1 AND complejo_id = $2 AND estado_revision = 'APROBADO'`
+			if err := tx.QueryRow(ctx, adelantoSQL, locked.ID, locked.ComplejoID,
+				formatDecimal(locked.MontoAdelanto)).Scan(&adelantoPagado); err != nil {
+				return fmt.Errorf("error consultando adelanto conciliado de la reserva: %w", err)
+			}
 		}
 		horario, err := getHorarioByDia(ctx, tx, locked.ComplejoID, diaSemana)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		tarifas, err := listActiveTarifasForDay(ctx, tx, locked.ComplejoID, targetCancha.ID, diaSemana)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		var cuponPtr *CuponRecord
 		if locked.CuponID != nil {
 			cuponRec, err := getCuponByID(ctx, tx, locked.ComplejoID, *locked.CuponID)
 			if err != nil {
-				return 0, err
+				return err
 			}
 			cuponPtr = &cuponRec
 		}
@@ -1479,12 +1379,11 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 			normInicio,
 			normFin,
 			cuponPtr,
-			locked.MontoAdelanto,
-			locked.ReembolsoPendiente,
+			adelantoPagado,
 			locked.DBNow,
 		)
 		if err != nil {
-			return 0, err
+			return err
 		}
 
 		normInicio = recalc.Inicio
@@ -1494,12 +1393,10 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 		montoTotal = recalc.MontoTotal
 		montoAdelanto = recalc.MontoAdelanto
 		saldoPendiente = recalc.SaldoPendiente
-		reembolsoPendiente = recalc.ReembolsoPendiente
-		excedenteReembolso = recalc.ExcedenteReembolso
 	}
 
 	if err := expireOverlappingStaleHoldsTx(ctx, tx, targetCancha.ID, normInicio, normFin, locked.DBNow); err != nil {
-		return 0, err
+		return err
 	}
 
 	const updateSQL = `
@@ -1511,7 +1408,8 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 		    monto_total = $7::numeric(10,2),
 		    monto_adelanto = $8::numeric(10,2),
 		    saldo_pendiente = $9::numeric(10,2),
-		    reembolso_pendiente = $10,
+		    reembolso_pendiente = false,
+		    monto_adelanto_externo_cobrado = $10::numeric(10,2),
 		    reprogramaciones_count = reprogramaciones_count + 1
 		WHERE id = $1
 		  AND estado = 'CONFIRMADA'`
@@ -1526,13 +1424,13 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 		formatDecimal(montoTotal),
 		formatDecimal(montoAdelanto),
 		formatDecimal(saldoPendiente),
-		reembolsoPendiente,
+		adelantoExternoCobrado,
 	)
 	if err != nil {
-		return 0, mapReservaPgError(err)
+		return mapReservaPgError(err)
 	}
 	if tag.RowsAffected() == 0 {
-		return 0, ErrInvalidReservaState
+		return ErrInvalidReservaState
 	}
 
 	accion := AccionReprogramadaJugador
@@ -1547,12 +1445,6 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 		} else {
 			auditMotivo = "Reserva reprogramada por el jugador"
 		}
-	}
-	if excedenteReembolso > 0 {
-		auditMotivo = fmt.Sprintf(
-			"%s (nuevo total S/ %.2f menor al adelanto previo S/ %.2f; excedente pendiente de reembolso: S/ %.2f)",
-			auditMotivo, montoTotal, locked.MontoAdelanto, excedenteReembolso,
-		)
 	}
 
 	if err := insertAuditoriaTx(ctx, tx, auditInsertParams{
@@ -1570,7 +1462,7 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 		ActorID:          &in.ActorID,
 		Motivo:           auditMotivo,
 	}); err != nil {
-		return 0, err
+		return err
 	}
 
 	newIniLima := normInicio.In(limaLocation)
@@ -1586,11 +1478,8 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 				newFinLima.Format("15:04"),
 				saldoPendiente,
 			)
-			if excedenteReembolso > 0 {
-				msg += fmt.Sprintf(" Existe un excedente de S/ %.2f pendiente de reembolso directo.", excedenteReembolso)
-			}
 			if err := insertNotificacionTx(ctx, tx, *locked.JugadorID, &locked.ComplejoID, &locked.ID, NotifReservaReprogramada, "Reserva reprogramada por el complejo", msg); err != nil {
-				return 0, err
+				return err
 			}
 		}
 	} else {
@@ -1602,40 +1491,37 @@ func executeReprogramTx(ctx context.Context, tx pgx.Tx, in ReprogramarTxInput) (
 			newFinLima.Format("15:04"),
 			saldoPendiente,
 		)
-		if excedenteReembolso > 0 {
-			msg += fmt.Sprintf(" Requiere reembolso directo de excedente por S/ %.2f.", excedenteReembolso)
-		}
 		if err := insertNotificacionTx(ctx, tx, locked.DuenoID, &locked.ComplejoID, &locked.ID, NotifReservaReprogramada, "Reserva reprogramada por jugador", msg); err != nil {
-			return 0, err
+			return err
 		}
 	}
 
-	return excedenteReembolso, nil
+	return nil
 }
 
 // ---------- Helpers internos transaccionales (Fase 3B) ----------
 
 type lockedReservaRow struct {
-	ID                    uuid.UUID
-	ComplejoID            uuid.UUID
-	ComplejoNombre        string
-	DuenoID               uuid.UUID
-	HorasMinCancelacion   int16
-	CanchaID              uuid.UUID
-	CanchaNombre          string
-	JugadorID             *uuid.UUID
-	Origen                string
-	Estado                string
-	CuponID               *uuid.UUID
-	Inicio                time.Time
-	Fin                   time.Time
-	MontoTotal            float64
-	MontoAdelanto         float64
-	SaldoPendiente        float64
-	ReembolsoPendiente    bool
-	FaltaContabilizada    bool
-	ReprogramacionesCount int16
-	DBNow                 time.Time
+	ID                     uuid.UUID
+	ComplejoID             uuid.UUID
+	ComplejoNombre         string
+	DuenoID                uuid.UUID
+	HorasMinCancelacion    int16
+	CanchaID               uuid.UUID
+	CanchaNombre           string
+	JugadorID              *uuid.UUID
+	Origen                 string
+	Estado                 string
+	CuponID                *uuid.UUID
+	Inicio                 time.Time
+	Fin                    time.Time
+	MontoTotal             float64
+	MontoAdelanto          float64
+	SaldoPendiente         float64
+	AdelantoExternoCobrado float64
+	FaltaContabilizada     bool
+	ReprogramacionesCount  int16
+	DBNow                  time.Time
 }
 
 func lockDuenoReservaTx(ctx context.Context, tx pgx.Tx, complejoID, reservaID uuid.UUID) (lockedReservaRow, error) {
@@ -1657,7 +1543,7 @@ func lockDuenoReservaTx(ctx context.Context, tx pgx.Tx, complejoID, reservaID uu
 			r.monto_total::float8,
 			r.monto_adelanto::float8,
 			r.saldo_pendiente::float8,
-			r.reembolso_pendiente, r.falta_contabilizada, r.reprogramaciones_count,
+			COALESCE(r.monto_adelanto_externo_cobrado, r.monto_adelanto)::float8, r.falta_contabilizada, r.reprogramaciones_count,
 			clock_timestamp()
 		FROM reservas r
 		INNER JOIN complejos c ON c.id = r.complejo_id
@@ -1688,7 +1574,7 @@ func lockReservaByIDTx(ctx context.Context, tx pgx.Tx, reservaID uuid.UUID) (loc
 			r.monto_total::float8,
 			r.monto_adelanto::float8,
 			r.saldo_pendiente::float8,
-			r.reembolso_pendiente, r.falta_contabilizada, r.reprogramaciones_count,
+			COALESCE(r.monto_adelanto_externo_cobrado, r.monto_adelanto)::float8, r.falta_contabilizada, r.reprogramaciones_count,
 			clock_timestamp()
 		FROM reservas r
 		INNER JOIN complejos c ON c.id = r.complejo_id
@@ -1719,7 +1605,7 @@ func scanLockedReserva(ctx context.Context, row pgx.Row) (lockedReservaRow, erro
 		&out.MontoTotal,
 		&out.MontoAdelanto,
 		&out.SaldoPendiente,
-		&out.ReembolsoPendiente,
+		&out.AdelantoExternoCobrado,
 		&out.FaltaContabilizada,
 		&out.ReprogramacionesCount,
 		&out.DBNow,
@@ -1730,6 +1616,10 @@ func scanLockedReserva(ctx context.Context, row pgx.Row) (lockedReservaRow, erro
 		return lockedReservaRow{}, fmt.Errorf("error bloqueando reserva: %w", err)
 	}
 	return out, nil
+}
+
+func (r *PostgresRepository) GetDuenoReservaDetail(ctx context.Context, complejoID, reservaID uuid.UUID) (DuenoReservaDetail, error) {
+	return getDuenoReservaDetail(ctx, r.pool, complejoID, reservaID)
 }
 
 func getDuenoReservaDetail(ctx context.Context, q dbQuerier, complejoID, reservaID uuid.UUID) (DuenoReservaDetail, error) {
@@ -1773,10 +1663,11 @@ func getDuenoReservaDetail(ctx context.Context, q dbQuerier, complejoID, reserva
 			r.reprogramaciones_count,
 			r.created_at,
 			r.updated_at,
-			NOW()
+			NOW(), COALESCE(f.faltas_count, 0)
 		FROM reservas r
 		INNER JOIN canchas ca ON ca.id = r.cancha_id
 		LEFT JOIN usuarios u ON u.id = r.jugador_id
+		LEFT JOIN jugador_faltas_complejo f ON f.jugador_id = r.jugador_id AND f.complejo_id = r.complejo_id
 		WHERE r.id = $1 AND r.complejo_id = $2`
 
 	var (
@@ -1833,6 +1724,7 @@ func getDuenoReservaDetail(ctx context.Context, q dbQuerier, complejoID, reserva
 		&createdAt,
 		&updatedAt,
 		&dbNow,
+		&out.FaltasComplejo,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return DuenoReservaDetail{}, ErrReservaNotFound
@@ -2013,39 +1905,7 @@ func getJugadorReservaDetailWithQuerier(ctx context.Context, q dbQuerier, reserv
 }
 
 func getComplejoByIDForDueno(ctx context.Context, q dbQuerier, complejoID uuid.UUID) (ComplejoContext, error) {
-	const query = `
-		SELECT
-			id, dueno_id, slug, nombre, publicado,
-			unidad_reserva_min, hold_duracion_min,
-			tipo_adelanto, valor_adelanto::float8,
-			horas_min_cancelacion, terminos_reserva,
-			estado_suscripcion, suscripcion_vence_at
-		FROM complejos
-		WHERE id = $1`
-
-	var c ComplejoContext
-	err := q.QueryRow(ctx, query, complejoID).Scan(
-		&c.ID,
-		&c.DuenoID,
-		&c.Slug,
-		&c.Nombre,
-		&c.Publicado,
-		&c.UnidadReservaMin,
-		&c.HoldDuracionMin,
-		&c.TipoAdelanto,
-		&c.ValorAdelanto,
-		&c.HorasMinCancelacion,
-		&c.TerminosReserva,
-		&c.EstadoSuscripcion,
-		&c.SuscripcionVenceAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ComplejoContext{}, ErrComplejoNotFound
-		}
-		return ComplejoContext{}, fmt.Errorf("error consultando complejo del dueño: %w", err)
-	}
-	return c, nil
+	return getComplejoContext(ctx, q, `id = $1`, complejoID)
 }
 
 func getCuponByID(ctx context.Context, q dbQuerier, complejoID, cuponID uuid.UUID) (CuponRecord, error) {

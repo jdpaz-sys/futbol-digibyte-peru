@@ -309,7 +309,7 @@ func (r *PostgresRepository) SetMetodoPagoQR(
 	ctx context.Context,
 	complejoID, metodoID uuid.UUID,
 	qrURL, qrStorageKey *string,
-	requireWalletType bool,
+	requireDirectType bool,
 ) (MetodoPago, *string, *string, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -331,8 +331,10 @@ func (r *PostgresRepository) SetMetodoPagoQR(
 		return MetodoPago{}, nil, nil, fmt.Errorf("error consultando método de pago para QR: %w", err)
 	}
 
-	if requireWalletType && tipo != MetodoPagoYape && tipo != MetodoPagoPlin {
-		return MetodoPago{}, nil, nil, ErrMetodoPagoNoQR
+	if requireDirectType {
+		if err := validateMetodoPagoDirecto(tipo, nil, nil); err != nil {
+			return MetodoPago{}, nil, nil, err
+		}
 	}
 
 	updateSQL := `
@@ -559,8 +561,8 @@ func (s *Service) UploadMetodoPagoQR(ctx context.Context, complejoID, metodoID u
 	if err != nil {
 		return MetodoPago{}, err
 	}
-	if current.Tipo != MetodoPagoYape && current.Tipo != MetodoPagoPlin {
-		return MetodoPago{}, ErrMetodoPagoNoQR
+	if err := validateMetodoPagoDirecto(current.Tipo, nil, nil); err != nil {
+		return MetodoPago{}, err
 	}
 
 	fileID := uuid.New()

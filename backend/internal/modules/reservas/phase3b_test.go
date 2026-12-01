@@ -328,6 +328,14 @@ func (f *fakeStore) MarkNoShowTx(_ context.Context, complejoID, reservaID, _ uui
 }
 
 func (f *fakeStore) CancelReservaJugadorTx(_ context.Context, jugadorID, reservaID uuid.UUID, motivo string) (JugadorReservaDetail, error) {
+	return f.cancelReservaJugador(jugadorID, reservaID, motivo, false)
+}
+
+func (f *fakeStore) AvisarNoAsistenciaTx(_ context.Context, jugadorID, reservaID uuid.UUID, motivo string) (JugadorReservaDetail, error) {
+	return f.cancelReservaJugador(jugadorID, reservaID, motivo, true)
+}
+
+func (f *fakeStore) cancelReservaJugador(jugadorID, reservaID uuid.UUID, motivo string, aviso bool) (JugadorReservaDetail, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -339,17 +347,15 @@ func (f *fakeStore) CancelReservaJugadorTx(_ context.Context, jugadorID, reserva
 		return JugadorReservaDetail{}, ErrReservaForbidden
 	}
 	complejo := f.complejos[r.ComplejoID]
-	switch r.Estado {
-	case EstadoPendientePago:
-		r.ReembolsoPendiente = false
-	case EstadoPorValidar, EstadoConfirmada:
+	if r.Estado != EstadoPendientePago && r.Estado != EstadoPorValidar && r.Estado != EstadoConfirmada {
+		return JugadorReservaDetail{}, ErrInvalidReservaState
+	}
+	if !aviso && r.Estado != EstadoPendientePago {
 		if err := ValidateCancellationWindow(r.Inicio, complejo.HorasMinCancelacion, f.now); err != nil {
 			return JugadorReservaDetail{}, err
 		}
-		r.ReembolsoPendiente = true
-	default:
-		return JugadorReservaDetail{}, ErrInvalidReservaState
 	}
+	r.ReembolsoPendiente = false
 
 	now := f.now
 	r.Estado = EstadoCancelada
@@ -378,19 +384,12 @@ func (f *fakeStore) CancelReservaDuenoTx(_ context.Context, complejoID, reservaI
 	if r.Estado != EstadoPendientePago && r.Estado != EstadoPorValidar && r.Estado != EstadoConfirmada {
 		return DuenoReservaDetail{}, ErrInvalidReservaState
 	}
-	orig := r.Origen
-	if orig == "" {
-		orig = OrigenApp
-	}
-	reembolso := (orig == OrigenApp && (r.Estado == EstadoPorValidar || r.Estado == EstadoConfirmada)) ||
-		(orig == OrigenExterna && toCents(r.MontoAdelanto) > 0)
-
 	now := f.now
 	m := motivo
 	r.Estado = EstadoCancelada
 	r.CanceladoAt = &now
 	r.MotivoCancelacion = &m
-	r.ReembolsoPendiente = reembolso
+	r.ReembolsoPendiente = false
 	if r.CuponID != nil {
 		if c, exists := f.cupones[*r.CuponID]; exists && c.UsosActuales > 0 {
 			c.UsosActuales--
@@ -402,7 +401,7 @@ func (f *fakeStore) CancelReservaDuenoTx(_ context.Context, complejoID, reservaI
 	return f.buildFakeDuenoDetail(r), nil
 }
 
-func (f *fakeStore) MarkReembolsoResueltoTx(_ context.Context, complejoID, reservaID, _ uuid.UUID, _ string) (DuenoReservaDetail, error) {
+func (f *fakeStore) GetDuenoReservaDetail(_ context.Context, complejoID, reservaID uuid.UUID) (DuenoReservaDetail, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -410,12 +409,6 @@ func (f *fakeStore) MarkReembolsoResueltoTx(_ context.Context, complejoID, reser
 	if !ok || r.ComplejoID != complejoID {
 		return DuenoReservaDetail{}, ErrReservaNotFound
 	}
-	if !r.ReembolsoPendiente {
-		return DuenoReservaDetail{}, ErrReembolsoNoPendiente
-	}
-	now := f.now
-	r.ReembolsoPendiente = false
-	r.ReembolsoResueltoAt = &now
 	return f.buildFakeDuenoDetail(r), nil
 }
 
@@ -423,12 +416,11 @@ func (f *fakeStore) ReprogramarJugadorTx(_ context.Context, in ReprogramarTxInpu
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	excedente, r, err := f.doFakeReprogram(in)
+	r, err := f.doFakeReprogram(in)
 	if err != nil {
 		return JugadorReservaDetail{}, err
 	}
 	d := f.buildFakeJugadorDetail(r)
-	d.ExcedenteReembolso = excedente
 	return d, nil
 }
 
@@ -436,37 +428,36 @@ func (f *fakeStore) ReprogramarDuenoTx(_ context.Context, in ReprogramarTxInput)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	excedente, r, err := f.doFakeReprogram(in)
+	r, err := f.doFakeReprogram(in)
 	if err != nil {
 		return DuenoReservaDetail{}, err
 	}
 	d := f.buildFakeDuenoDetail(r)
-	d.ExcedenteReembolso = excedente
 	return d, nil
 }
 
-func (f *fakeStore) doFakeReprogram(in ReprogramarTxInput) (float64, *fakeReservaRecord, error) {
+func (f *fakeStore) doFakeReprogram(in ReprogramarTxInput) (*fakeReservaRecord, error) {
 	r, ok := f.reservas[in.ReservaID]
 	if !ok {
-		return 0, nil, ErrReservaNotFound
+		return nil, ErrReservaNotFound
 	}
 	if in.IsDueno {
 		if in.ComplejoID == nil || r.ComplejoID != *in.ComplejoID {
-			return 0, nil, ErrReservaNotFound
+			return nil, ErrReservaNotFound
 		}
 	} else {
 		if in.JugadorID == nil || r.JugadorID != *in.JugadorID {
-			return 0, nil, ErrReservaForbidden
+			return nil, ErrReservaForbidden
 		}
 	}
 	if r.Estado != EstadoConfirmada {
-		return 0, nil, ErrInvalidReservaState
+		return nil, ErrInvalidReservaState
 	}
 
 	complejo := f.complejos[r.ComplejoID]
 	if !in.IsDueno {
 		if err := ValidateCancellationWindow(r.Inicio, complejo.HorasMinCancelacion, f.now); err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 	}
 
@@ -476,12 +467,12 @@ func (f *fakeStore) doFakeReprogram(in ReprogramarTxInput) (float64, *fakeReserv
 	}
 	cancha, ok := f.canchas[targetCanchaID]
 	if !ok || cancha.ComplejoID != complejo.ID || !cancha.Activa {
-		return 0, nil, ErrCanchaNotFound
+		return nil, ErrCanchaNotFound
 	}
 
 	_, diaSemana, _, _, err := ExtractRangeMinutesLima(in.NuevoInicio, in.NuevoFin)
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
 
 	var cuponPtr *CuponRecord
@@ -501,14 +492,13 @@ func (f *fakeStore) doFakeReprogram(in ReprogramarTxInput) (float64, *fakeReserv
 		in.NuevoFin,
 		cuponPtr,
 		r.MontoAdelanto,
-		r.ReembolsoPendiente,
 		f.now,
 	)
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
 	if f.hasOverlap(targetCanchaID, recalc.Inicio, recalc.Fin, r.ID) {
-		return 0, nil, ErrSlotNotAvailable
+		return nil, ErrSlotNotAvailable
 	}
 
 	oldCancha := r.CanchaID
@@ -522,7 +512,7 @@ func (f *fakeStore) doFakeReprogram(in ReprogramarTxInput) (float64, *fakeReserv
 	r.MontoTotal = recalc.MontoTotal
 	r.MontoAdelanto = recalc.MontoAdelanto
 	r.SaldoPendiente = recalc.SaldoPendiente
-	r.ReembolsoPendiente = recalc.ReembolsoPendiente
+	r.ReembolsoPendiente = false
 	r.ReprogramacionesCount++
 
 	f.audits = append(f.audits, fakeAuditRecord{
@@ -537,7 +527,7 @@ func (f *fakeStore) doFakeReprogram(in ReprogramarTxInput) (float64, *fakeReserv
 		RangoNuevoIni:    &recalc.Inicio,
 		RangoNuevoFin:    &recalc.Fin,
 	})
-	return recalc.ExcedenteReembolso, r, nil
+	return r, nil
 }
 
 func (f *fakeStore) ListNotificaciones(_ context.Context, usuarioID uuid.UUID, filter ListNotificacionesFilter) (NotificacionesListResponse, error) {
@@ -789,7 +779,7 @@ func (f *fakeStore) buildFakeJugadorDetail(r *fakeReservaRecord) JugadorReservaD
 
 // ---------- Pruebas unitarias puras de Pricing Fase 3B ----------
 
-func TestCalculateReprogramPricingDayToNightAndOverpaymentRefund(t *testing.T) {
+func TestCalculateReprogramPricingDayToNightAndOverpayment(t *testing.T) {
 	loc := LimaLocation()
 	now := time.Date(2026, 11, 25, 10, 0, 0, 0, loc)
 	canchaID := uuid.New()
@@ -805,7 +795,7 @@ func TestCalculateReprogramPricingDayToNightAndOverpaymentRefund(t *testing.T) {
 		{ID: uuid.New(), DiaSemana: 4, MinutoInicio: 1080, MinutoFin: 1380, PrecioHora: 90.00, EsHoraMuerta: false}, // Noche S/ 90
 	}
 
-	// Caso 1: Franja día (S/ 60, adelanto S/ 30) -> Franja noche (S/ 90) => adelanto=30, saldo=60, reembolso=false
+	// Caso 1: Franja día (S/ 60, adelanto S/ 30) -> Franja noche (S/ 90) => adelanto=30, saldo=60
 	resUp, err := CalculateReprogramPricing(
 		complejo,
 		canchaID,
@@ -815,17 +805,16 @@ func TestCalculateReprogramPricingDayToNightAndOverpaymentRefund(t *testing.T) {
 		time.Date(2026, 11, 26, 20, 0, 0, 0, loc),
 		nil,
 		30.00,
-		false,
 		now,
 	)
 	if err != nil {
 		t.Fatalf("error inesperado en reprogramación a franja noche: %v", err)
 	}
-	if resUp.MontoTotal != 90.00 || resUp.MontoAdelanto != 30.00 || resUp.SaldoPendiente != 60.00 || resUp.ReembolsoPendiente || resUp.ExcedenteReembolso != 0 {
+	if resUp.MontoTotal != 90.00 || resUp.MontoAdelanto != 30.00 || resUp.SaldoPendiente != 60.00 {
 		t.Fatalf("recálculo día->noche incorrecto: %+v", resUp)
 	}
 
-	// Caso 2: Nuevo total (S/ 60) < adelanto pagado (S/ 80) => saldo=0, adelanto=60, reembolso=true, excedente=20
+	// Caso 2: Nuevo total (S/ 60) < adelanto pagado (S/ 80) => saldo=0, adelanto=60
 	resDown, err := CalculateReprogramPricing(
 		complejo,
 		canchaID,
@@ -835,13 +824,12 @@ func TestCalculateReprogramPricingDayToNightAndOverpaymentRefund(t *testing.T) {
 		time.Date(2026, 11, 26, 11, 0, 0, 0, loc),
 		nil,
 		80.00,
-		false,
 		now,
 	)
 	if err != nil {
 		t.Fatalf("error inesperado en reprogramación con excedente: %v", err)
 	}
-	if resDown.MontoTotal != 60.00 || resDown.MontoAdelanto != 60.00 || resDown.SaldoPendiente != 0.00 || !resDown.ReembolsoPendiente || resDown.ExcedenteReembolso != 20.00 {
+	if resDown.MontoTotal != 60.00 || resDown.MontoAdelanto != 60.00 || resDown.SaldoPendiente != 0.00 {
 		t.Fatalf("recálculo con excedente incorrecto: %+v", resDown)
 	}
 
@@ -862,7 +850,6 @@ func TestCalculateReprogramPricingDayToNightAndOverpaymentRefund(t *testing.T) {
 		time.Date(2026, 11, 26, 11, 0, 0, 0, loc),
 		cupon,
 		30.00,
-		false,
 		now,
 	); !errors.Is(err, ErrCuponNotStackableDeadHour) {
 		t.Fatalf("esperaba ErrCuponNotStackableDeadHour, got %v", err)
@@ -1183,7 +1170,7 @@ func TestPhase3BFullFlowAndTenantIsolation(t *testing.T) {
 		CanchaID:       cancha1ID,
 		JugadorID:      jugadorID,
 		Origen:         OrigenApp,
-		Estado:         EstadoConfirmada,
+		Estado:         EstadoPorValidar,
 		Inicio:         time.Date(2026, 11, 27, 16, 0, 0, 0, loc), // 54h en el futuro (> 24h)
 		Fin:            time.Date(2026, 11, 27, 17, 0, 0, 0, loc),
 		PrecioBase:     60,
@@ -1192,23 +1179,26 @@ func TestPhase3BFullFlowAndTenantIsolation(t *testing.T) {
 		SaldoPendiente: 30,
 		CreatedAt:      now,
 	}
-	rrCancelOK := doJSON(http.MethodPost, "/api/v1/jugador/reservas/"+resInWinID.String()+"/cancelar", "jugador-1", `{"motivo":"Cambio de planes"}`)
-	if rrCancelOK.Code != http.StatusOK {
-		t.Fatalf("cancelación en ventana falló (%d): %s", rrCancelOK.Code, rrCancelOK.Body.String())
-	}
-	_ = json.Unmarshal(rrCancelOK.Body.Bytes(), &jugEnv)
-	if jugEnv.Data.Estado != EstadoCancelada || !jugEnv.Data.ReembolsoPendiente {
-		t.Fatalf("cancelación en ventana debe marcar reembolso_pendiente=true: %+v", jugEnv.Data)
+	for _, accion := range []string{"cancelar", "no-podre-asistir"} {
+		reserva := *store.reservas[resInWinID]
+		reserva.ID = uuid.New()
+		store.reservas[reserva.ID] = &reserva
+		aprobada := doJSON(http.MethodPost, "/api/v1/dueno/reservas/"+reserva.ID.String()+"/aprobar", "dueno-1", `{}`)
+		if aprobada.Code != http.StatusOK {
+			t.Fatalf("aprobación del adelanto: %d %s", aprobada.Code, aprobada.Body)
+		}
+		rr := doJSON(http.MethodPost, "/api/v1/jugador/reservas/"+reserva.ID.String()+"/"+accion, "jugador-1", `{"motivo":"Cambio de planes"}`)
+		if err := json.Unmarshal(rr.Body.Bytes(), &jugEnv); rr.Code != http.StatusOK || err != nil {
+			t.Fatalf("%s falló: %d %s", accion, rr.Code, rr.Body)
+		}
+		if jugEnv.Data.Estado != EstadoCancelada || jugEnv.Data.ReembolsoPendiente {
+			t.Fatalf("%s debe cancelar sin reembolso pendiente: %+v", accion, jugEnv.Data)
+		}
 	}
 
-	// Dueño resuelve reembolso
 	rrReemb := doJSON(http.MethodPost, "/api/v1/dueno/reservas/"+resInWinID.String()+"/reembolso-resuelto", "dueno-1", `{}`)
-	if rrReemb.Code != http.StatusOK {
-		t.Fatalf("reembolso-resuelto falló (%d): %s", rrReemb.Code, rrReemb.Body.String())
-	}
-	_ = json.Unmarshal(rrReemb.Body.Bytes(), &detailEnv)
-	if detailEnv.Data.ReembolsoPendiente || detailEnv.Data.ReembolsoResueltoAt == nil {
-		t.Fatalf("reembolso-resuelto no limpió bandera: %+v", detailEnv.Data)
+	if rrReemb.Code != http.StatusGone || !strings.Contains(rrReemb.Body.String(), "REEMBOLSOS_DESHABILITADOS") {
+		t.Fatalf("reembolso-resuelto debe devolver 410: %d %s", rrReemb.Code, rrReemb.Body.String())
 	}
 
 	// Reserva dentro de las próximas 24h -> 422 CANCELLATION_WINDOW_EXPIRED
@@ -1244,5 +1234,102 @@ func TestPhase3BFullFlowAndTenantIsolation(t *testing.T) {
 	_ = json.Unmarshal(rrNoShow.Body.Bytes(), &detailEnv)
 	if detailEnv.Data.Estado != EstadoNoShow || detailEnv.Data.ReembolsoPendiente {
 		t.Fatalf("estado NO_SHOW inválido: %+v", detailEnv.Data)
+	}
+}
+
+type projectionStore struct {
+	Store
+	item   DuenoReservaItem
+	detail DuenoReservaDetail
+}
+
+func (s projectionStore) ListDuenoReservas(context.Context, uuid.UUID, DuenoReservasQueryParams) ([]DuenoReservaItem, int, error) {
+	return []DuenoReservaItem{s.item}, 1, nil
+}
+
+func (s projectionStore) GetDuenoReservaDetail(context.Context, uuid.UUID, uuid.UUID) (DuenoReservaDetail, error) {
+	return s.detail, nil
+}
+
+func TestProyeccionReservasPorRol(t *testing.T) {
+	venue, booking, jugador, voucher, cupon := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	now := time.Date(2026, 11, 26, 10, 0, 0, 0, LimaLocation())
+	evidencia := BuildEvidenciaEndpoint(voucher)
+	comprobante := ComprobanteInfo{ID: voucher, EvidenciaEndpoint: &evidencia}
+	store := projectionStore{
+		item: DuenoReservaItem{
+			ID: booking, Estado: EstadoPorValidar, CanchaNombre: "Cancha 1", JugadorID: &jugador,
+			Inicio: now, Fin: now.Add(time.Hour), NotasInternas: ptrStr("Uso interno"),
+			PrecioBase: 100, MontoDescuento: 10, MontoTotal: 90, MontoAdelanto: 30, SaldoPendiente: 60,
+			FaltasComplejo: 4, AlertaFaltas: true, UltimoComprobantePendiente: &comprobante,
+		},
+		detail: DuenoReservaDetail{
+			ID: booking, Estado: EstadoPorValidar, Cancha: CanchaInfo{Nombre: "Cancha 1"}, JugadorID: &jugador,
+			Inicio: now, Fin: now.Add(time.Hour), NotasInternas: ptrStr("Uso interno"), CuponID: &cupon,
+			PrecioBase: 100, MontoDescuento: 10, MontoTotal: 90, MontoAdelanto: 30, SaldoPendiente: 60,
+			FaltasComplejo: 4, Comprobantes: []ComprobanteInfo{comprobante},
+		},
+	}
+	handler := NewHandler(NewService(store, nil, nil), nil, nil)
+	router := apphttp.NewRouter(apphttp.RouterConfig{
+		TokenParser: func(token string) (apphttp.AuthUser, error) {
+			rol := apphttp.RoleDueno
+			if token == "recepcionista" {
+				rol = apphttp.RoleRecepcionista
+			}
+			return apphttp.AuthUser{UserID: uuid.New(), Rol: rol, ComplejoID: &venue}, nil
+		},
+		TenantChecker:      func(context.Context, uuid.UUID, uuid.UUID) (bool, error) { return true, nil },
+		MountDueno:         handler.RegisterDuenoRoutes,
+		MountRecepcionista: handler.RegisterRecepcionistaRoutes,
+	})
+	for _, rol := range []string{"recepcionista", "dueno"} {
+		for _, path := range []string{"/reservas", "/reservas/" + booking.String()} {
+			t.Run(rol+path, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "/api/v1/"+rol+path, nil)
+				req.Header.Set("Authorization", "Bearer "+rol)
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, req)
+				var envelope struct {
+					Data map[string]any `json:"data"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &envelope); w.Code != http.StatusOK || err != nil {
+					t.Fatalf("respuesta incorrecta: %d %s", w.Code, w.Body)
+				}
+				data := envelope.Data
+				campoCancha := "cancha"
+				admin := []string{"notas_internas", "precio_base", "monto_descuento"}
+				detail := path != "/reservas"
+				var recibo map[string]any
+				if detail {
+					admin = append(admin, "cupon_id")
+					recibo = data["comprobantes"].([]any)[0].(map[string]any)
+				} else {
+					campoCancha = "cancha_nombre"
+					data = data["items"].([]any)[0].(map[string]any)
+					recibo = data["ultimo_comprobante_pendiente"].(map[string]any)
+				}
+				for _, key := range admin {
+					if _, exists := data[key]; exists != (rol == "dueno") {
+						t.Errorf("visibilidad incorrecta para %s: %s", key, w.Body)
+					}
+				}
+				for _, key := range []string{"estado", campoCancha, "inicio", "fin", "jugador_id", "monto_total", "monto_adelanto", "saldo_pendiente"} {
+					if _, exists := data[key]; !exists {
+						t.Errorf("falta %s: %s", key, w.Body)
+					}
+				}
+				wantURL := evidencia
+				if rol == "recepcionista" {
+					if data["faltas_complejo"] != float64(4) || data["alerta_faltas"] != true || data["saldo_pendiente"] != float64(60) {
+						t.Errorf("faltas, alerta o saldo incorrectos: %s", w.Body)
+					}
+					wantURL = "/api/v1/recepcionista/comprobantes/" + voucher.String() + "/evidencia"
+				}
+				if recibo["evidencia_endpoint"] != wantURL || (rol == "recepcionista" && recibo["evidencia_url"] != wantURL) {
+					t.Errorf("enlace de evidencia incorrecto: %+v", recibo)
+				}
+			})
+		}
 	}
 }

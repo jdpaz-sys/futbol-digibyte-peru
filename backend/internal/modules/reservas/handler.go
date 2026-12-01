@@ -427,8 +427,8 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, r *http.Request, even
 		apphttp.WriteError(w, http.StatusUnprocessableEntity, "INVALID_RESERVA_ORIGEN", err.Error())
 	case errors.Is(err, ErrCancellationWindowExpired):
 		apphttp.WriteError(w, http.StatusUnprocessableEntity, "CANCELLATION_WINDOW_EXPIRED", err.Error())
-	case errors.Is(err, ErrReembolsoNoPendiente):
-		apphttp.WriteError(w, http.StatusConflict, "REEMBOLSO_NO_PENDIENTE", err.Error())
+	case errors.Is(err, ErrMargenAnticipacion):
+		apphttp.WriteError(w, http.StatusUnprocessableEntity, "MARGEN_ANTICIPACION_INSUFICIENTE", err.Error())
 	case errors.Is(err, ErrMetodoPagoNotFound):
 		apphttp.WriteError(w, http.StatusNotFound, "METODO_PAGO_NOT_FOUND", err.Error())
 	case errors.Is(err, ErrMetodoPagoNoManual):

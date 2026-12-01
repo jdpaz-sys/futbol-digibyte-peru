@@ -53,7 +53,7 @@ type Repository interface {
 	CreateMetodoPago(ctx context.Context, p SaveMetodoPagoParams) (MetodoPago, error)
 	UpdateMetodoPago(ctx context.Context, p SaveMetodoPagoParams) (MetodoPago, error)
 	DeactivateMetodoPago(ctx context.Context, complejoID, metodoID uuid.UUID) (MetodoPago, error)
-	SetMetodoPagoQR(ctx context.Context, complejoID, metodoID uuid.UUID, qrURL, qrStorageKey *string, requireWalletType bool) (MetodoPago, *string, *string, error)
+	SetMetodoPagoQR(ctx context.Context, complejoID, metodoID uuid.UUID, qrURL, qrStorageKey *string, requireDirectType bool) (MetodoPago, *string, *string, error)
 }
 
 type rowScanner interface {

@@ -159,9 +159,9 @@ func (r *PostgresRepository) UpdateComplejo(ctx context.Context, params UpdateCo
 			valor_adelanto = $16::numeric(10,2),
 			horas_min_cancelacion = $17,
 			terminos_reserva = $18,
-			modalidad_pago = COALESCE($19, modalidad_pago),
-			margen_anticipacion_min = COALESCE($20, margen_anticipacion_min),
-			exigir_adelanto_si_4_faltas = COALESCE($21, exigir_adelanto_si_4_faltas)
+			modalidad_pago = COALESCE($19::varchar, modalidad_pago),
+			margen_anticipacion_min = COALESCE($20::integer, margen_anticipacion_min),
+			exigir_adelanto_si_4_faltas = COALESCE($21::boolean, exigir_adelanto_si_4_faltas)
 		WHERE id = $1
 		RETURNING id`
 

@@ -166,7 +166,7 @@ func TestPase2APostgresReservaYRecepcion(t *testing.T) {
 		end := now.Add(-minus)
 		return id(`INSERT INTO reservas (complejo_id, cancha_id, jugador_id, origen, estado, rango_horario,
 			terminos_aceptados_at, precio_base, monto_total, monto_adelanto, saldo_pendiente)
-			VALUES ($1, $2, $3, 'APP', 'CONFIRMADA', tstzrange($4, $5, '[)'), NOW(), 100, 100, $6, 100 - $6)
+			VALUES ($1, $2, $3, 'APP', 'CONFIRMADA', tstzrange($4, $5, '[)'), NOW(), 100, 100, $6::numeric, 100 - $6::numeric)
 			RETURNING id`, venue, court, player, end.Add(-30*time.Minute), end, deposit)
 	}
 	if _, err := repo.MarkNoShowTx(ctx, venue, closedBooking(49*time.Hour, false), owner, ""); !errors.Is(err, ErrNoShowFueraVentana) {

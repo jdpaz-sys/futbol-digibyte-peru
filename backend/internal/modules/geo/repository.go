@@ -53,7 +53,7 @@ func (r *Repository) ExplorePublicComplejos(ctx context.Context, q ExploreComple
 
 	if q.UseGPS {
 		args = append(args, q.Lng, q.Lat, q.RadioMetros)
-		pointGeog := "ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography"
+		pointGeog := "ST_SetSRID(ST_MakePoint($1::float8, $2::float8), 4326)::geography"
 		whereParts = append(whereParts, fmt.Sprintf("ST_DWithin(c.ubicacion, %s, $3)", pointGeog))
 		distExpr = fmt.Sprintf("ROUND(ST_Distance(c.ubicacion, %s)::numeric, 2)::float8", pointGeog)
 		sortBy = fmt.Sprintf("ST_Distance(c.ubicacion, %s), LOWER(c.nombre), c.id", pointGeog)
@@ -61,21 +61,21 @@ func (r *Repository) ExplorePublicComplejos(ctx context.Context, q ExploreComple
 
 	if q.Departamento != "" {
 		args = append(args, q.Departamento)
-		whereParts = append(whereParts, fmt.Sprintf("LOWER(c.departamento) = LOWER($%d)", len(args)))
+		whereParts = append(whereParts, fmt.Sprintf("LOWER(c.departamento) = LOWER($%d::text)", len(args)))
 	}
 	if q.Provincia != "" {
 		args = append(args, q.Provincia)
-		whereParts = append(whereParts, fmt.Sprintf("LOWER(c.provincia) = LOWER($%d)", len(args)))
+		whereParts = append(whereParts, fmt.Sprintf("LOWER(c.provincia) = LOWER($%d::text)", len(args)))
 	}
 	if q.Distrito != "" {
 		args = append(args, q.Distrito)
-		whereParts = append(whereParts, fmt.Sprintf("LOWER(c.distrito) = LOWER($%d)", len(args)))
+		whereParts = append(whereParts, fmt.Sprintf("LOWER(c.distrito) = LOWER($%d::text)", len(args)))
 	}
 	if q.QueryLike != "" {
 		args = append(args, q.QueryLike)
 		idx := len(args)
 		whereParts = append(whereParts, fmt.Sprintf(
-			`(LOWER(c.nombre) LIKE LOWER($%d) ESCAPE '\' OR LOWER(COALESCE(c.direccion_escrita, '')) LIKE LOWER($%d) ESCAPE '\' OR LOWER(COALESCE(c.referencias, '')) LIKE LOWER($%d) ESCAPE '\')`,
+			`(LOWER(c.nombre) LIKE LOWER($%d::text) ESCAPE '\' OR LOWER(COALESCE(c.direccion_escrita, '')) LIKE LOWER($%d::text) ESCAPE '\' OR LOWER(COALESCE(c.referencias, '')) LIKE LOWER($%d::text) ESCAPE '\')`,
 			idx, idx, idx,
 		))
 	}

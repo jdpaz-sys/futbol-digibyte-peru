@@ -300,7 +300,7 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 		VALUES (
 			$1, $2, $3, $3, 'APP',
 			tstzrange($4::timestamptz, $5::timestamptz, '[)'),
-			$14,
+			$14::varchar,
 			$6,
 			$7::numeric(10,2),
 			$8::numeric(10,2),
@@ -308,8 +308,8 @@ func (r *PostgresRepository) CreateHoldTx(ctx context.Context, in CreateHoldTxIn
 			$10::numeric(10,2),
 			$11::numeric(10,2),
 			$12::timestamptz,
-			CASE WHEN $14 = 'PENDIENTE_PAGO' THEN $12::timestamptz + make_interval(mins => $13::integer) END,
-			CASE WHEN $14 = 'POR_VALIDAR' THEN $12::timestamptz END
+			CASE WHEN $14::varchar = 'PENDIENTE_PAGO' THEN $12::timestamptz + make_interval(mins => $13::integer) END,
+			CASE WHEN $14::varchar = 'POR_VALIDAR' THEN $12::timestamptz END
 		)
 		RETURNING
 			id,

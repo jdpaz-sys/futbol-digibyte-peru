@@ -173,9 +173,9 @@ func (s *DisponibilidadUnificada) query(ctx context.Context, f disponibilidadFil
 				h.minuto_apertura::int + GREATEST(0, (($2::int - 120 - h.minuto_apertura + c.unidad_reserva_min - 1) / c.unidad_reserva_min)) * c.unidad_reserva_min,
 				LEAST(h.minuto_cierre - $3::int, $2::int + 120), c.unidad_reserva_min::int) m(minuto)
 			WHERE c.publicado AND c.estado_suscripcion IN ('PRUEBA','ACTIVA') AND c.suscripcion_vence_at > NOW()
-			  AND ($5 = '' OR ca.modalidad = $5)
-			  AND ($6 = '' OR LOWER(c.distrito) LIKE $6 OR LOWER(c.provincia) LIKE $6)
-			  AND ($7 = '' OR LOWER(c.nombre) LIKE $7 OR LOWER(c.distrito) LIKE $7 OR LOWER(c.provincia) LIKE $7)
+			  AND ($5::text = '' OR ca.modalidad = $5::text)
+			  AND ($6::text = '' OR LOWER(c.distrito) LIKE $6::text OR LOWER(c.provincia) LIKE $6::text)
+			  AND ($7::text = '' OR LOWER(c.nombre) LIKE $7::text OR LOWER(c.distrito) LIKE $7::text OR LOWER(c.provincia) LIKE $7::text)
 			  AND m.minuto >= h.minuto_apertura AND m.minuto + $3::int <= h.minuto_cierre
 			  AND $3::int % c.unidad_reserva_min = 0
 			  AND $1::timestamptz + make_interval(mins => m.minuto) >= NOW() + make_interval(mins => c.margen_anticipacion_min)
